@@ -1,14 +1,32 @@
+# OS & IDE
 .DS_Store
+.idea/
+.vscode/
+
+# Python & environments
 .venv/
+venv/
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
 .pytest_cache/
 .ipynb_checkpoints/
 .mypy_cache/
 .ruff_cache/
-.idea/
-reports/figures/
-reports/tables/
-reports/episodes/
+
+# Raw & processed market data (keep compact committed fixtures)
 data/raw/
 data/processed/
+!data/fixtures/
+!data/fixtures/**
+
+# Ad-hoc experiment runs & heavy timeseries parquets (keep curated CSVs, JSON & PNGs)
+reports/runs/
+reports/episodes/
+reports/tables/**/*.parquet
+reports/tables/*.parquet
+!reports/figures/
+!reports/tables/
