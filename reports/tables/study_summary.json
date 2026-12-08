@@ -1,0 +1,60 @@
+{
+  "datasets_evaluated": [
+    "binance_usdm_2024_2025_5m",
+    "bybit_svb_depeg_2023_1m",
+    "binance_march_vol_2024_1m",
+    "binance_yen_unwind_2024_1m"
+  ],
+  "self_excitation_diagnostics": {
+    "binance_usdm_2024_2025_5m": {
+      "shock_event_count": 5888,
+      "shock_event_rate": 0.056012176560121765,
+      "hawkes_fit_ok_ratio": 0.9972507610350076,
+      "hawkes_n_mean": 0.07348271077224933,
+      "hawkes_n_max": 0.9791017665498113,
+      "ingarch_fit_ok_ratio": 0.9890315829528158,
+      "ingarch_n_mean": 0.040505077899307365,
+      "ingarch_n_max": 0.22509589376221392,
+      "depeg_bar_count": 0,
+      "stress_bar_count": 7592
+    },
+    "bybit_svb_depeg_2023_1m": {
+      "shock_event_count": 503,
+      "shock_event_rate": 0.05821759259259259,
+      "hawkes_fit_ok_ratio": 0.8332175925925925,
+      "hawkes_n_mean": 0.29573865739879446,
+      "hawkes_n_max": 0.3791145385075329,
+      "ingarch_fit_ok_ratio": 0.3332175925925926,
+      "ingarch_n_mean": 0.20645679891340152,
+      "ingarch_n_max": 0.24076273703771572,
+      "depeg_bar_count": 5749,
+      "stress_bar_count": 8483
+    },
+    "binance_march_vol_2024_1m": {
+      "shock_event_count": 419,
+      "shock_event_rate": 0.04849537037037037,
+      "hawkes_fit_ok_ratio": 0.8332175925925925,
+      "hawkes_n_mean": 0.41462754683979847,
+      "hawkes_n_max": 0.6302309304074135,
+      "ingarch_fit_ok_ratio": 0.3332175925925926,
+      "ingarch_n_mean": 0.2719559173551476,
+      "ingarch_n_max": 0.4545913078041023,
+      "depeg_bar_count": 0,
+      "stress_bar_count": 1572
+    },
+    "binance_yen_unwind_2024_1m": {
+      "shock_event_count": 443,
+      "shock_event_rate": 0.0439484126984127,
+      "hawkes_fit_ok_ratio": 0.8570436507936507,
+      "hawkes_n_mean": 0.4061136714388355,
+      "hawkes_n_max": 0.5635675792531317,
+      "ingarch_fit_ok_ratio": 0.4284722222222222,
+      "ingarch_n_mean": 0.38242070168040504,
+      "ingarch_n_max": 0.47663488526732845,
+      "depeg_bar_count": 0,
+      "stress_bar_count": 1276
+    }
+  },
+  "has_walkforward": true,
+  "has_sensitivity": true
+}
