@@ -1,0 +1,47 @@
+{
+  "dataset_id": "bybit_svb_depeg_2023_5m",
+  "venue": "bybit",
+  "market_type": "spot",
+  "bar_freq": "5min",
+  "timestamp_alignment": "bar_close_utc",
+  "price_source": "spot_klines",
+  "start_utc": "2023-03-10T00:05:00+00:00",
+  "end_utc": "2023-03-13T00:00:00+00:00",
+  "date_range_inclusive": [
+    "2023-03-10",
+    "2023-03-12"
+  ],
+  "assets": [
+    "BTC",
+    "ETH",
+    "SOL"
+  ],
+  "quotes": [
+    "USDC",
+    "USDT"
+  ],
+  "has_funding": false,
+  "has_usdcusdt_spot": false,
+  "has_liquidity": false,
+  "row_count": 864,
+  "column_count": 36,
+  "missing_bar_ratios": {
+    "BTCUSDC": 0.0,
+    "BTCUSDT": 0.0,
+    "ETHUSDC": 0.0,
+    "ETHUSDT": 0.0,
+    "SOLUSDC": 0.0,
+    "SOLUSDT": 0.0
+  },
+  "generated_utc": "2026-12-08T00:08:20+00:00",
+  "source_urls": [
+    "https://api.bybit.com/v5/market/kline?category=spot&symbol=BTCUSDC&interval=1",
+    "https://api.bybit.com/v5/market/kline?category=spot&symbol=BTCUSDT&interval=1",
+    "https://api.bybit.com/v5/market/kline?category=spot&symbol=ETHUSDC&interval=1",
+    "https://api.bybit.com/v5/market/kline?category=spot&symbol=ETHUSDT&interval=1",
+    "https://api.bybit.com/v5/market/kline?category=spot&symbol=SOLUSDC&interval=1",
+    "https://api.bybit.com/v5/market/kline?category=spot&symbol=SOLUSDT&interval=1"
+  ],
+  "fixture_file_kb": 139.64,
+  "compression_note": "Lossless float64 OHLC prices; volumes rounded (2 dec base, 0 dec quote) with zstd-19."
+}
