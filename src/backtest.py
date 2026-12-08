@@ -1,474 +1,509 @@
+"""Institutional-grade tradeable backtester for USDC/USDT crypto spreads.
+
+Guarantees apples-to-apples, 100% tradeable PnL accounting across ALL variants:
+- Track A (`2leg_direct`): Direct pair trade (short BTCUSDC, long BTCUSDT for q > 0)
+  with exact USD/USDT-numeraire mark-to-market translation:
+      r_pair(t) = -r_USDC(t) * (E_t / E_{t-1}) + r_USDT(t)
+  where E_t is the causal USDC/USDT exchange rate. During a USDC depeg, this
+  captures exact USD-denominated exposure (no free/untradeable FX hedge!).
+- Track B (`4leg_hedged_rv`): Fully-costed linear 4-leg RV portfolio
+  (BTCUSDC - BTCUSDT) - w * (ETHUSDC - ETHUSDT), paying fees, half-spread,
+  impact, and funding on ALL 4 legs.
+- Exact 8-hour funding-rate settlement cashflows when funding data is provided.
+- Strict execution latency modeling (`execution_delay_bars`: 0, 1, 2, 5 bars).
+- Unified cost accounting (zero 2x mismatch between strategy and backtest).
+- Fixed active-bar metrics including 100% of entry-bar costs, mathematically
+  exact active annualization sqrt(active_ratio * periods_per_year), exact
+  completed-trade holding duration, compounded equity & drawdown, and Lo (2002)
+  autocorrelation-adjusted Sharpe inference.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
-from pathlib import Path
+import math
+from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from src.decomposition import infer_bar_minutes
+from src.execution_model import (
+    ExecutionCostConfig,
+    compute_four_leg_cost_series,
+    compute_pair_cost_frame,
+    spot_borrow_cost_per_bar_bps,
+)
+from src.stats import (
+    deflated_sharpe_ratio,
+    expected_shortfall,
+    lo_sharpe_inference,
+    periods_per_year_from_freq,
+    probabilistic_sharpe_ratio,
+)
+
+VALID_TRACKS = {"2leg_direct", "4leg_hedged_rv"}
+
 
 @dataclass(frozen=True)
 class BacktestConfig:
-    cost_bps: float = 1.0
-    naive_threshold: float = 0.001
-    position_mode: str = "stateful"
-    exit_on_widen: bool = False
-    exit_on_mean_reversion: bool = True
-    min_holding_bars: int = 5
-    max_holding_bars: int | None = None
-    widen_floor_size: float = 0.25
+    track: str = "2leg_direct"
+    target_asset: str = "BTC"
+    hedge_asset: str = "ETH"
+    hedge_weight: float = 1.0
+    quote_a: str = "USDC"
+    quote_b: str = "USDT"
+    execution_delay_bars: int = 1
+    fee_bps_per_leg: float = 1.0
+    half_spread_bps_per_leg: float = 0.15
+    impact_coeff: float = 0.25
+    order_notional_usd: float = 100_000.0
+    spot_short_borrow_apr: float = 0.0
+    usdc_collateral_weight: float = 0.0
+    include_funding: bool = True
+    naive_entry_bps: float = 10.0
+    naive_exit_bps: float = 0.0
 
 
-MIN_COMPARABLE_ACTIVE_RATIO = 0.01
+def _leg_close(prices: pd.DataFrame, asset: str, quote: str) -> pd.Series:
+    for col in (f"{asset.upper()}{quote.upper()}_close", f"{asset.upper()}{quote.upper()}"):
+        if col in prices.columns:
+            return pd.to_numeric(prices[col], errors="coerce").astype(np.float64)
+    raise KeyError(f"Missing price column for {asset.upper()}{quote.upper()}_close")
 
 
-def periods_per_year_from_freq(freq: str) -> float:
-    seconds = pd.to_timedelta(freq).total_seconds()
-    if seconds <= 0:
-        raise ValueError("freq must map to a positive timedelta")
-    return (365.25 * 24 * 3600) / seconds
+def _to_execution_cost_config(cfg: BacktestConfig) -> ExecutionCostConfig:
+    return ExecutionCostConfig(
+        name=f"fee_{cfg.fee_bps_per_leg:g}bps_per_leg",
+        fee_bps_usdc_leg=float(cfg.fee_bps_per_leg),
+        fee_bps_usdt_leg=float(cfg.fee_bps_per_leg),
+        half_spread_bps_usdc_leg=float(cfg.half_spread_bps_per_leg),
+        half_spread_bps_usdt_leg=float(cfg.half_spread_bps_per_leg),
+        impact_k=float(cfg.impact_coeff),
+        order_notional_usd=float(cfg.order_notional_usd),
+        spot_short_borrow_apr=float(cfg.spot_short_borrow_apr),
+    )
 
 
-def _sharpe_ratio(pnl: pd.Series) -> float:
-    clean = pnl.loc[pnl.notna()].astype(float)
-    if clean.empty:
-        return 0.0
-    std = float(clean.std(ddof=0))
-    if not np.isfinite(std) or std <= 0:
-        return 0.0
-    mean = float(clean.mean())
-    if not np.isfinite(mean):
-        return 0.0
-    return mean / std
-
-
-def _position_from_trade_signal(decision_i: object, m_i: float) -> float:
-    if str(decision_i) != "Trade" or not np.isfinite(m_i):
-        return 0.0
-    sign = float(np.sign(m_i))
-    return sign if sign != 0.0 else 0.0
-
-
-def _decision_to_position_one_bar(decision: pd.Series, m_t: pd.Series) -> pd.DataFrame:
-    pos = pd.Series(0.0, index=decision.index, name="position")
-    trade_idx = decision.eq("Trade") & m_t.notna()
-    pos.loc[trade_idx] = np.sign(m_t.loc[trade_idx]).astype(float)
-
-    prev = pos.shift(1).fillna(0.0)
-    event = pd.Series("Flat", index=decision.index, name="position_event", dtype="object")
-    event.loc[(prev == 0.0) & (pos != 0.0)] = "Entry"
-    event.loc[(prev != 0.0) & (pos == 0.0)] = "Exit"
-    event.loc[(prev != 0.0) & (pos != 0.0) & (np.sign(prev) != np.sign(pos))] = "Flip"
-    event.loc[(prev != 0.0) & (pos != 0.0) & (np.sign(prev) == np.sign(pos))] = "Hold"
-    hold_bars = pd.Series(0, index=decision.index, name="holding_bars", dtype=int)
-    hold_bars.loc[pos.ne(0)] = 1
-    return pd.concat([pos, event, hold_bars], axis=1)
-
-
-def _decision_to_position_stateful(
-    decision: pd.Series,
-    m_t: pd.Series,
+def compute_portfolio_one_way_cost_bps(
+    prices: pd.DataFrame,
+    cfg: BacktestConfig,
     *,
-    exit_on_widen: bool,
-    exit_on_mean_reversion: bool,
-    min_holding_bars: int,
-    max_holding_bars: int | None,
+    liquidity: pd.DataFrame | None = None,
+) -> pd.Series:
+    """Exact causal one-way cost (bps) per unit of |Delta pos| via src.execution_model.
+
+    - Track A (`2leg_direct`): sum of BTCUSDC + BTCUSDT one-way leg costs.
+    - Track B (`4leg_hedged_rv`): sum of BTC legs + |hedge_weight| * (ETH legs).
+    """
+    track = str(cfg.track).strip().lower()
+    if track not in VALID_TRACKS:
+        raise ValueError(f"Unsupported track={cfg.track!r}. Expected one of {sorted(VALID_TRACKS)}.")
+
+    exec_cfg = _to_execution_cost_config(cfg)
+    if track == "4leg_hedged_rv":
+        frame = compute_four_leg_cost_series(
+            prices,
+            target_asset=cfg.target_asset,
+            hedge_asset=cfg.hedge_asset,
+            hedge_weight=cfg.hedge_weight,
+            cfg=exec_cfg,
+            liquidity=liquidity,
+        )
+        return frame["one_way_four_leg_cost_bps"].rename("one_way_cost_bps")
+
+    frame = compute_pair_cost_frame(
+        prices,
+        asset=cfg.target_asset,
+        cfg=exec_cfg,
+        liquidity=liquidity,
+    )
+    return frame["one_way_pair_cost_bps"].rename("one_way_cost_bps")
+
+
+def compute_funding_differential(
+    index: pd.DatetimeIndex,
+    funding: pd.DataFrame | None,
+    cfg: BacktestConfig,
+) -> tuple[pd.Series, pd.Series]:
+    """Return (settlement_cashflow_per_unit, causal_latest_8h_diff) for the configured track.
+
+    For ShortPremium (q = +1: short BTCUSDC, long BTCUSDT):
+      Longs pay shorts when F > 0 -> Short BTCUSDC receives +F_USDC,
+      Long BTCUSDT pays -F_USDT -> net cashflow = +(F_USDC - F_USDT).
+    """
+    zero = pd.Series(0.0, index=index, dtype="float64")
+    if funding is None or funding.empty:
+        return zero.rename("funding_settlement_unit"), zero.rename("funding_diff_8h_latest")
+
+    ta_col = f"{cfg.target_asset.upper()}{cfg.quote_a.upper()}_funding"
+    tb_col = f"{cfg.target_asset.upper()}{cfg.quote_b.upper()}_funding"
+    if ta_col not in funding.columns or tb_col not in funding.columns:
+        return zero.rename("funding_settlement_unit"), zero.rename("funding_diff_8h_latest")
+
+    # Align settlement timestamps onto price index (exact timestamp match, zero elsewhere)
+    f_ta = pd.to_numeric(funding[ta_col], errors="coerce").reindex(index)
+    f_tb = pd.to_numeric(funding[tb_col], errors="coerce").reindex(index)
+    diff_settlement = (f_ta - f_tb).fillna(0.0)
+    # Strictly causal latest realized 8h funding diff (available after settlement)
+    diff_latest = (f_ta - f_tb).ffill().fillna(0.0)
+
+    if str(cfg.track).strip().lower() == "4leg_hedged_rv":
+        ha_col = f"{cfg.hedge_asset.upper()}{cfg.quote_a.upper()}_funding"
+        hb_col = f"{cfg.hedge_asset.upper()}{cfg.quote_b.upper()}_funding"
+        if ha_col in funding.columns and hb_col in funding.columns:
+            f_ha = pd.to_numeric(funding[ha_col], errors="coerce").reindex(index)
+            f_hb = pd.to_numeric(funding[hb_col], errors="coerce").reindex(index)
+            w = float(cfg.hedge_weight)
+            diff_settlement = diff_settlement - w * (f_ha - f_hb).fillna(0.0)
+            diff_latest = diff_latest - w * (f_ha - f_hb).ffill().fillna(0.0)
+
+    return (
+        diff_settlement.rename("funding_settlement_unit"),
+        diff_latest.rename("funding_diff_8h_latest"),
+    )
+
+
+def _pair_usd_return(
+    prices: pd.DataFrame,
+    asset: str,
+    quote_a: str,
+    quote_b: str,
+    fx_ratio: pd.Series,
+) -> pd.Series:
+    """Exact USDT/USD-numeraire return for ShortPremium (short quote_a, long quote_b).
+
+    Proof:
+      Short $1 of BTCUSDC (settled in USDC) earns -r_USDC in USDC = -r_USDC * (E_t / E_{t-1}) in USDT.
+      Long  $1 of BTCUSDT (settled in USDT) earns +r_USDT in USDT.
+      Net pair return = -r_USDC * (E_t / E_{t-1}) + r_USDT.
+    """
+    pa = _leg_close(prices, asset, quote_a)
+    pb = _leg_close(prices, asset, quote_b)
+    ra = pa.pct_change().fillna(0.0)
+    rb = pb.pct_change().fillna(0.0)
+    return (-ra * fx_ratio + rb).fillna(0.0)
+
+
+def extract_completed_trades(
+    pos_exec: pd.Series,
+    net_pnl: pd.Series,
+    gross_pnl: pd.Series,
+    funding_pnl: pd.Series,
+    costs: pd.Series,
 ) -> pd.DataFrame:
-    idx = decision.index
-    pos_values = np.zeros(len(idx), dtype=float)
-    hold_values = np.zeros(len(idx), dtype=int)
-    events = np.full(len(idx), "Flat", dtype=object)
+    """Segment executed position series into discrete completed trades (entry cost -> exit cost)."""
+    p = pos_exec.to_numpy(dtype=np.float64)
+    pnl = net_pnl.to_numpy(dtype=np.float64)
+    gpnl = gross_pnl.to_numpy(dtype=np.float64)
+    fpnl = funding_pnl.to_numpy(dtype=np.float64)
+    cst = costs.to_numpy(dtype=np.float64)
+    idx = pos_exec.index
+    n = p.size
 
-    prev_pos = 0.0
-    prev_holding = 0
-    min_hold = max(1, int(min_holding_bars))
-    max_hold = None if max_holding_bars is None else max(1, int(max_holding_bars))
+    trades: list[dict[str, Any]] = []
+    in_trade = False
+    start_i = 0
+    side = 0.0
+    t_net = 0.0
+    t_gross = 0.0
+    t_fund = 0.0
+    t_cost = 0.0
+    max_abs_pos = 0.0
 
-    for i, (decision_i, m_i) in enumerate(zip(decision.to_numpy(), m_t.to_numpy())):
-        current = prev_pos
-        exited_this_bar = False
+    for t in range(n):
+        prev = p[t - 1] if t > 0 else 0.0
+        curr = p[t]
+        prev_sign = float(np.sign(prev))
+        curr_sign = float(np.sign(curr))
 
-        if current != 0.0:
-            should_exit = False
-            decision_str = str(decision_i)
-            if decision_str == "Risk-off":
-                should_exit = True
-            elif exit_on_widen and decision_str == "Widen" and prev_holding >= min_hold:
-                should_exit = True
-            elif exit_on_mean_reversion and np.isfinite(m_i) and (m_i * current <= 0.0):
-                should_exit = True
-            elif max_hold is not None and prev_holding >= max_hold:
-                should_exit = True
-            if should_exit:
-                current = 0.0
-                exited_this_bar = True
-
-        # Enforce exit conditions for this bar; otherwise max-holding and safety exits
-        # can be bypassed by immediate same-bar re-entry.
-        if not exited_this_bar:
-            target = _position_from_trade_signal(decision_i, float(m_i) if np.isfinite(m_i) else np.nan)
-            if target != 0.0:
-                if current == 0.0:
-                    current = target
-                elif np.sign(current) != np.sign(target):
-                    current = target
-
-        if current == 0.0:
-            holding = 0
-        elif prev_pos == 0.0 or np.sign(prev_pos) != np.sign(current):
-            holding = 1
+        if not in_trade:
+            if curr != 0.0:
+                in_trade = True
+                start_i = t
+                side = curr_sign
+                # Entry bar t carries the entry transaction cost (gross_pnl[t] == 0)
+                t_net = pnl[t]
+                t_gross = gpnl[t]
+                t_fund = fpnl[t]
+                t_cost = cst[t]
+                max_abs_pos = abs(curr)
         else:
-            holding = prev_holding + 1
+            if curr_sign == side:
+                t_net += pnl[t]
+                t_gross += gpnl[t]
+                t_fund += fpnl[t]
+                t_cost += cst[t]
+                max_abs_pos = max(max_abs_pos, abs(curr))
+            elif curr == 0.0:
+                # Exit bar t carries final bar return + exit transaction cost
+                t_net += pnl[t]
+                t_gross += gpnl[t]
+                t_fund += fpnl[t]
+                t_cost += cst[t]
+                trades.append(
+                    {
+                        "entry_time": idx[start_i],
+                        "exit_time": idx[t],
+                        "side": "ShortPremium" if side > 0 else "LongPremium",
+                        "holding_bars": int(t - start_i),
+                        "peak_size": float(max_abs_pos),
+                        "gross_pnl": float(t_gross),
+                        "funding_pnl": float(t_fund),
+                        "costs": float(t_cost),
+                        "net_pnl": float(t_net),
+                    }
+                )
+                in_trade = False
+            else:
+                # Direct flip: split exit/entry bar cost proportionally by leg turnover
+                exit_turn = abs(prev)
+                entry_turn = abs(curr)
+                tot_turn = max(exit_turn + entry_turn, 1e-12)
+                exit_cost = cst[t] * (exit_turn / tot_turn)
+                entry_cost = cst[t] * (entry_turn / tot_turn)
+                t_gross += gpnl[t]
+                t_fund += fpnl[t]
+                t_cost += exit_cost
+                t_net += gpnl[t] + fpnl[t] - exit_cost
+                trades.append(
+                    {
+                        "entry_time": idx[start_i],
+                        "exit_time": idx[t],
+                        "side": "ShortPremium" if side > 0 else "LongPremium",
+                        "holding_bars": int(t - start_i),
+                        "peak_size": float(max_abs_pos),
+                        "gross_pnl": float(t_gross),
+                        "funding_pnl": float(t_fund),
+                        "costs": float(t_cost),
+                        "net_pnl": float(t_net),
+                    }
+                )
+                # Start opposite-side trade at bar t
+                start_i = t
+                side = curr_sign
+                t_gross = 0.0
+                t_fund = 0.0
+                t_cost = entry_cost
+                t_net = -entry_cost
+                max_abs_pos = abs(curr)
 
-        if prev_pos == 0.0 and current != 0.0:
-            event = "Entry"
-        elif prev_pos != 0.0 and current == 0.0:
-            event = "Exit"
-        elif prev_pos != 0.0 and current != 0.0 and np.sign(prev_pos) != np.sign(current):
-            event = "Flip"
-        elif current != 0.0:
-            event = "Hold"
-        else:
-            event = "Flat"
+    if in_trade and n > 0:
+        trades.append(
+            {
+                "entry_time": idx[start_i],
+                "exit_time": idx[-1],
+                "side": "ShortPremium" if side > 0 else "LongPremium",
+                "holding_bars": int(max(1, (n - 1) - start_i)),
+                "peak_size": float(max_abs_pos),
+                "gross_pnl": float(t_gross),
+                "funding_pnl": float(t_fund),
+                "costs": float(t_cost),
+                "net_pnl": float(t_net),
+            }
+        )
 
-        pos_values[i] = current
-        hold_values[i] = holding
-        events[i] = event
-        prev_pos = current
-        prev_holding = holding
+    return pd.DataFrame(trades)
 
-    return pd.DataFrame(
+
+def run_tradeable_backtest(
+    prices: pd.DataFrame,
+    target_position: pd.Series,
+    *,
+    usdc_usdt_rate: pd.Series,
+    cfg: BacktestConfig | None = None,
+    funding: pd.DataFrame | None = None,
+    liquidity: pd.DataFrame | None = None,
+    one_way_cost_bps: pd.Series | None = None,
+    action: pd.Series | None = None,
+    bar_freq: str | None = None,
+    n_trials_dsr: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, float]]:
+    """Run exact tradeable USD-numeraire backtest and compute institutional metrics.
+
+    Returns
+    -------
+    trade_log : per-bar DataFrame with position, gross_pnl, funding_pnl, costs, net_pnl, equity, drawdown
+    trades_df : completed discrete trade ledger
+    metrics   : dictionary of performance, risk, turnover, and Lo/DSR statistical metrics
+    """
+    cfg = cfg or BacktestConfig()
+    track = str(cfg.track).strip().lower()
+    if track not in VALID_TRACKS:
+        raise ValueError(f"Unsupported track={cfg.track!r}. Expected one of {sorted(VALID_TRACKS)}.")
+
+    idx = prices.index
+    bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
+    freq_str = bar_freq or f"{int(round(bar_minutes))}min"
+    ppy = periods_per_year_from_freq(freq_str)
+
+    # Execution latency delay: signal at t executes at t + d close
+    delay = max(0, int(cfg.execution_delay_bars))
+    pos_sig = pd.to_numeric(target_position.reindex(idx), errors="coerce").fillna(0.0).clip(lower=-1.0, upper=1.0)
+    pos_exec = pos_sig.shift(delay).fillna(0.0).rename("pos_exec")
+    pos_held = pos_exec.shift(1).fillna(0.0).rename("pos_held")
+
+    # Exact USD/USDT numeraire rate ratio E_t / E_{t-1} (strictly causal)
+    fx_rate = pd.to_numeric(usdc_usdt_rate.reindex(idx), errors="coerce").ffill().fillna(1.0).clip(lower=0.1, upper=10.0)
+    fx_ratio = (fx_rate / fx_rate.shift(1)).replace([np.inf, -np.inf], np.nan).fillna(1.0)
+
+    # Exact tradeable unit pair / 4-leg RV return
+    unit_ret = _pair_usd_return(prices, cfg.target_asset, cfg.quote_a, cfg.quote_b, fx_ratio)
+    if track == "4leg_hedged_rv":
+        hedge_ret = _pair_usd_return(prices, cfg.hedge_asset, cfg.quote_a, cfg.quote_b, fx_ratio)
+        unit_ret = unit_ret - float(cfg.hedge_weight) * hedge_ret
+
+    # Optional isolated USDC collateral mark-to-market drag when holding an open position
+    coll_w = max(0.0, float(cfg.usdc_collateral_weight))
+    collateral_pnl = (pos_held.abs().gt(0.0).astype(np.float64) * coll_w * (fx_ratio - 1.0)).rename("collateral_pnl")
+
+    gross_pnl = (pos_held * unit_ret + collateral_pnl).rename("gross_pnl")
+
+    # Exact 8h funding-rate settlement cashflows (or spot short-borrow carry drag)
+    if cfg.include_funding and funding is not None and not funding.empty:
+        fund_unit, _ = compute_funding_differential(idx, funding, cfg)
+        funding_pnl = (pos_held * fund_unit).rename("funding_pnl")
+    elif cfg.spot_short_borrow_apr > 0.0:
+        borrow_bar_bps = spot_borrow_cost_per_bar_bps(cfg.spot_short_borrow_apr, freq_str)
+        n_short_legs = 1.0 + (abs(float(cfg.hedge_weight)) if track == "4leg_hedged_rv" else 0.0)
+        funding_pnl = (-pos_held.abs() * n_short_legs * borrow_bar_bps * 1e-4).rename("funding_pnl")
+    else:
+        funding_pnl = pd.Series(0.0, index=idx, dtype="float64", name="funding_pnl")
+
+    # Exact unified transaction costs
+    if one_way_cost_bps is None:
+        c1_bps = compute_portfolio_one_way_cost_bps(prices, cfg, liquidity=liquidity)
+    else:
+        c1_bps = pd.to_numeric(one_way_cost_bps.reindex(idx), errors="coerce").ffill().fillna(0.0).clip(lower=0.0)
+        c1_bps = c1_bps.rename("one_way_cost_bps")
+
+    turnover = pos_exec.diff().abs().fillna(pos_exec.abs()).rename("turnover")
+    costs = (turnover * (c1_bps * 1e-4)).rename("costs")
+    net_pnl = (gross_pnl + funding_pnl - costs).rename("net_pnl")
+
+    # Compounded equity curve & exact percentage drawdown
+    equity = (1.0 + net_pnl.clip(lower=-0.999999)).cumprod().rename("equity")
+    running_peak = np.maximum(equity.cummax(), 1.0)
+    drawdown = ((equity / running_peak) - 1.0).rename("drawdown")
+
+    trade_log = pd.DataFrame(
         {
-            "position": pos_values,
-            "position_event": events,
-            "holding_bars": hold_values,
+            "pos_sig": pos_sig,
+            "pos_exec": pos_exec,
+            "pos_held": pos_held,
+            "unit_ret": unit_ret,
+            "gross_pnl": gross_pnl,
+            "funding_pnl": funding_pnl,
+            "turnover": turnover,
+            "one_way_cost_bps": c1_bps,
+            "costs": costs,
+            "net_pnl": net_pnl,
+            "equity": equity,
+            "drawdown": drawdown,
         },
         index=idx,
     )
+    trade_log.index.name = "timestamp_utc"
+    if action is not None:
+        trade_log["action"] = action.reindex(idx).astype("object")
 
+    trades_df = extract_completed_trades(pos_exec, net_pnl, gross_pnl, funding_pnl, costs)
 
-def _effective_stateful_size(
-    pos_sign: pd.Series,
-    size_signal: pd.Series,
-    *,
-    decision: pd.Series,
-    fallback_size: float = 1.0,
-    widen_floor_size: float | None = None,
-) -> pd.Series:
-    fallback = float(np.clip(float(fallback_size), 0.0, 1.0))
-    widen_floor = None if widen_floor_size is None else float(np.clip(float(widen_floor_size), 0.0, 1.0))
+    # Fixed active-bar mask: INCLUDES entry bars where turnover > 0!
+    active_mask = (pos_held.abs() > 0.0) | (turnover > 0.0)
+    active_ratio = float(active_mask.mean()) if len(active_mask) > 0 else 0.0
+    net_active = net_pnl.loc[active_mask]
 
-    sign_values = pd.to_numeric(pos_sign, errors="coerce").fillna(0.0).to_numpy(dtype=float)
-    signal_values = pd.to_numeric(size_signal, errors="coerce").clip(lower=0.0, upper=1.0).to_numpy(dtype=float)
-    decision_values = decision.astype(str).to_numpy(dtype=object)
-    effective = np.zeros(len(sign_values), dtype=float)
+    # Full-series Lo (2002) Sharpe & DSR inference
+    lo_full = lo_sharpe_inference(net_pnl, periods_per_year=ppy)
+    psr_full = probabilistic_sharpe_ratio(net_pnl)
+    dsr_info = deflated_sharpe_ratio(net_pnl, n_trials=n_trials_dsr)
 
-    prev_sign = 0.0
-    current_size = 0.0
-    for i, (sign_i, signal_i, decision_i) in enumerate(zip(sign_values, signal_values, decision_values)):
-        sign_i = float(sign_i)
-        decision_str = str(decision_i)
-        entered_or_flipped = (prev_sign == 0.0 and sign_i != 0.0) or (
-            prev_sign != 0.0 and sign_i != 0.0 and np.sign(prev_sign) != np.sign(sign_i)
-        )
-
-        has_positive_signal = np.isfinite(signal_i) and signal_i > 0.0
-        if sign_i == 0.0:
-            current_size = 0.0
-        elif entered_or_flipped:
-            if has_positive_signal:
-                current_size = float(signal_i)
-            elif current_size <= 0.0:
-                current_size = fallback
-        else:
-            if has_positive_signal:
-                current_size = float(signal_i)
-            elif current_size <= 0.0:
-                current_size = fallback
-
-        if sign_i != 0.0 and decision_str == "Widen" and widen_floor is not None:
-            if current_size <= 0.0:
-                current_size = min(fallback, widen_floor)
-            else:
-                current_size = min(current_size, widen_floor)
-
-        effective[i] = current_size if sign_i != 0.0 else 0.0
-        prev_sign = sign_i
-
-    return pd.Series(effective, index=pos_sign.index, name="position_size")
-
-
-def decision_to_position(
-    decision: pd.Series,
-    m_t: pd.Series,
-    *,
-    mode: str = "stateful",
-    exit_on_widen: bool = False,
-    exit_on_mean_reversion: bool = True,
-    min_holding_bars: int = 5,
-    max_holding_bars: int | None = None,
-) -> pd.DataFrame:
-    mode = str(mode).strip().lower()
-    if mode == "one_bar":
-        return _decision_to_position_one_bar(decision, m_t)
-    if mode == "stateful":
-        return _decision_to_position_stateful(
-            decision,
-            m_t,
-            exit_on_widen=exit_on_widen,
-            exit_on_mean_reversion=exit_on_mean_reversion,
-            min_holding_bars=min_holding_bars,
-            max_holding_bars=max_holding_bars,
-        )
-    raise ValueError(f"Unsupported position mode: {mode}. Expected 'stateful' or 'one_bar'.")
-
-
-def run_backtest(
-    premium: pd.Series,
-    decision: pd.Series,
-    m_t: pd.Series,
-    *,
-    freq: str,
-    cost_bps: float,
-    position_size: pd.Series | None = None,
-    dynamic_cost_bps: pd.Series | None = None,
-    position_mode: str = "stateful",
-    exit_on_widen: bool = False,
-    exit_on_mean_reversion: bool = True,
-    min_holding_bars: int = 5,
-    max_holding_bars: int | None = None,
-    widen_floor_size: float | None = None,
-    expected_edge_bps: pd.Series | None = None,
-    expected_cost_bps: pd.Series | None = None,
-    expected_net_bps: pd.Series | None = None,
-) -> tuple[pd.DataFrame, dict[str, float]]:
-    p = premium.astype(float).copy()
-    mode = str(position_mode).strip().lower()
-    position_frame = decision_to_position(
-        decision,
-        m_t,
-        mode=mode,
-        exit_on_widen=exit_on_widen,
-        exit_on_mean_reversion=exit_on_mean_reversion,
-        min_holding_bars=min_holding_bars,
-        max_holding_bars=max_holding_bars,
-    )
-    pos_sign = pd.to_numeric(position_frame["position"], errors="coerce").fillna(0.0).rename("position_sign")
-    if position_size is None:
-        size = pd.Series(1.0, index=pos_sign.index, dtype="float64")
+    # Active-bar Sharpe with mathematically exact sqrt(active_ratio * ppy) scaling
+    if net_active.size >= 2 and float(net_active.std(ddof=1)) > 1e-15:
+        sharpe_active_bar = float(net_active.mean() / net_active.std(ddof=1))
+        sharpe_active_ann = float(sharpe_active_bar * math.sqrt(max(active_ratio * ppy, 1.0)))
     else:
-        size = pd.to_numeric(position_size.reindex(pos_sign.index), errors="coerce")
-        size = size.clip(lower=0.0, upper=1.0)
-    if mode == "stateful":
-        size = _effective_stateful_size(
-            pos_sign,
-            size,
-            decision=decision,
-            widen_floor_size=widen_floor_size,
-        ).rename("position_size")
+        sharpe_active_bar = 0.0
+        sharpe_active_ann = 0.0
+
+    # Compounded total & annualized return, Calmar, Sortino, ES95
+    cum_return = float(equity.iloc[-1] - 1.0) if not equity.empty else 0.0
+    horizon_days = float(max((idx[-1] - idx[0]).total_seconds(), 0.0) / 86400.0) if len(idx) > 1 else 0.0
+    years = max(horizon_days / 365.25, 1.0 / 365.25)
+    ann_return = float((max(equity.iloc[-1], 1e-9) ** (1.0 / years)) - 1.0) if horizon_days >= 1.0 else cum_return
+    max_dd = float(drawdown.min()) if not drawdown.empty else 0.0
+    calmar = float(ann_return / abs(max_dd)) if abs(max_dd) > 1e-9 else 0.0
+
+    downside = net_pnl.loc[net_pnl < 0.0]
+    down_std = float(np.sqrt(np.mean(np.square(downside.to_numpy(dtype=np.float64))))) if not downside.empty else 0.0
+    sortino_ann = float((net_pnl.mean() / down_std) * math.sqrt(ppy)) if down_std > 1e-15 else 0.0
+    es95_bar_bps = float(expected_shortfall(net_pnl.to_numpy(dtype=np.float64), alpha=0.05) * 1e4)
+
+    # Flip rates
+    pos_flip_rate = float(pos_exec.ne(pos_exec.shift(1)).iloc[1:].mean()) if len(pos_exec) > 1 else 0.0
+    if action is not None and len(action) > 1:
+        act = action.reindex(idx).astype(str)
+        decision_flip_rate = float(act.ne(act.shift(1)).iloc[1:].mean())
     else:
-        size = size.fillna(0.0).where(pos_sign.ne(0.0), 0.0).rename("position_size")
-    pos = (pos_sign * size).rename("position")
-    position_frame = position_frame.drop(columns=["position"]).copy()
-    position_frame.insert(0, "position_sign", pos_sign)
-    position_frame.insert(1, "position_size", size)
-    position_frame.insert(2, "position", pos)
+        decision_flip_rate = pos_flip_rate
 
-    dp = p.diff().fillna(0.0)
-    gross_pnl = (pos.shift(1).fillna(0.0) * (-dp)).rename("gross_pnl")
-    turnover = pos.diff().abs().fillna(pos.abs()).rename("turnover")
-
-    if dynamic_cost_bps is None:
-        cost_bps_applied = pd.Series(float(cost_bps), index=pos.index, dtype="float64", name="cost_bps_applied")
+    # Exact trade-level stats
+    n_trades = int(len(trades_df))
+    if n_trades > 0:
+        trade_win_rate = float((trades_df["net_pnl"] > 0.0).mean())
+        avg_trade_pnl_bps = float(trades_df["net_pnl"].mean() * 1e4)
+        avg_holding_bars = float(trades_df["holding_bars"].mean())
+        median_holding_bars = float(trades_df["holding_bars"].median())
     else:
-        cost_bps_applied = pd.to_numeric(dynamic_cost_bps.reindex(pos.index), errors="coerce")
-        cost_bps_applied = cost_bps_applied.fillna(float(cost_bps)).clip(lower=0.0).rename("cost_bps_applied")
+        trade_win_rate = 0.0
+        avg_trade_pnl_bps = 0.0
+        avg_holding_bars = 0.0
+        median_holding_bars = 0.0
 
-    costs = (turnover * (cost_bps_applied * 1e-4)).rename("costs")
-    net_pnl = (gross_pnl - costs).rename("net_pnl")
-    cum_pnl = net_pnl.cumsum().rename("cum_pnl")
-    drawdown = (cum_pnl - cum_pnl.cummax()).rename("drawdown")
-
-    out = pd.concat(
-        [
-            p.rename("premium"),
-            position_frame,
-            decision.rename("decision"),
-            gross_pnl,
-            cost_bps_applied,
-            costs,
-            net_pnl,
-            cum_pnl,
-            drawdown,
-        ],
-        axis=1,
-    )
-    out.index.name = "timestamp_utc"
-
-    entry_mask = out["position_event"].isin(["Entry", "Flip"])
-    if expected_edge_bps is not None:
-        expected_edge = pd.to_numeric(expected_edge_bps.reindex(out.index), errors="coerce")
-        out["expected_edge_bps_entry"] = expected_edge.where(entry_mask)
-    if expected_cost_bps is not None:
-        expected_cost = pd.to_numeric(expected_cost_bps.reindex(out.index), errors="coerce")
-        out["expected_cost_bps_entry"] = expected_cost.where(entry_mask)
-    if expected_net_bps is not None:
-        expected_net = pd.to_numeric(expected_net_bps.reindex(out.index), errors="coerce")
-        out["expected_net_bps_entry"] = expected_net.where(entry_mask)
-
-    in_market = pos.shift(1).abs() > 0
-    active_mask = in_market & net_pnl.notna()
-    pnl_when_active = net_pnl.loc[active_mask]
-    avg_active_size = float(pos.shift(1).abs().where(in_market).mean(skipna=True))
-    if not np.isfinite(avg_active_size):
-        avg_active_size = 0.0
-    annualization = np.sqrt(periods_per_year_from_freq(freq))
-    sharpe_full = _sharpe_ratio(net_pnl)
-    sharpe_full_annualized = float(sharpe_full * annualization)
-    sharpe_active = _sharpe_ratio(pnl_when_active)
-    sharpe_active_annualized = float(sharpe_active * annualization)
-    hit_rate = float((pnl_when_active > 0).mean()) if not pnl_when_active.empty else 0.0
-    decision_prev = decision.shift(1)
-    valid_decision_transition = decision.notna() & decision_prev.notna()
-    decision_flip = decision.ne(decision_prev) & valid_decision_transition
-    flip_rate = (
-        float(decision_flip.sum()) / float(valid_decision_transition.sum())
-        if int(valid_decision_transition.sum()) > 0
-        else 0.0
-    )
-
-    pos_num = pd.to_numeric(pos, errors="coerce")
-    pos_prev = pos_num.shift(1)
-    valid_position_transition = pos_num.notna() & pos_prev.notna()
-    position_flip = pos_num.ne(pos_prev) & valid_position_transition
-    position_flip_rate = (
-        float(position_flip.sum()) / float(valid_position_transition.sum())
-        if int(valid_position_transition.sum()) > 0
-        else 0.0
-    )
-
-    avg_holding = float(position_frame["holding_bars"].replace(0, np.nan).mean())
-    if not np.isfinite(avg_holding):
-        avg_holding = 0.0
-
-    horizon_days = 0.0
-    if len(p.index) > 1:
-        horizon_seconds = (p.index[-1] - p.index[0]).total_seconds()
-        horizon_days = float(max(horizon_seconds, 0.0) / (24 * 3600))
-
-    traded_cost_mask = turnover > 0.0
-    if bool(traded_cost_mask.any()):
-        cost_bps_applied_mean = float(cost_bps_applied.loc[traded_cost_mask].mean())
-    else:
-        cost_bps_applied_mean = float(cost_bps_applied.mean())
+    total_turnover = float(turnover.sum())
+    ann_turnover = float(total_turnover / years) if horizon_days >= 1.0 else total_turnover
+    traded_mask = turnover > 0.0
+    mean_cost_bps = float(c1_bps.loc[traded_mask].mean()) if bool(traded_mask.any()) else float(c1_bps.mean())
 
     metrics = {
-        # Primary Sharpe is full-series and non-annualized for short-horizon comparability.
-        "sharpe": sharpe_full,
-        "sharpe_full_annualized": sharpe_full_annualized,
-        "sharpe_active": sharpe_active,
-        "sharpe_active_annualized": sharpe_active_annualized,
-        "max_drawdown": float(drawdown.min()),
-        "turnover": float(turnover.sum()),
-        "pnl_net": float(net_pnl.sum()),
-        "flip_rate": flip_rate,
-        "hit_rate": hit_rate,
-        "active_ratio": float(in_market.mean()),
-        "avg_active_position_size": avg_active_size,
-        "position_flip_rate": position_flip_rate,
-        "avg_holding_bars": avg_holding,
+        "track": track,
+        "execution_delay_bars": int(delay),
         "n_bars": int(len(net_pnl)),
-        "n_active_bars": int(active_mask.sum()),
         "horizon_days": horizon_days,
-        "annualization_factor": float(annualization),
-        "cost_bps_applied_mean": cost_bps_applied_mean,
+        "cum_return": cum_return,
+        "cum_return_bps": cum_return * 1e4,
+        "gross_pnl_bps": float(gross_pnl.sum() * 1e4),
+        "funding_pnl_bps": float(funding_pnl.sum() * 1e4),
+        "total_costs_bps": float(costs.sum() * 1e4),
+        "ann_return": ann_return,
+        "sharpe_bar": lo_full["sharpe_bar"],
+        "sharpe_ann": lo_full["sharpe_ann"],
+        "se_sharpe_ann": lo_full["se_sharpe_ann"],
+        "t_stat_lo": lo_full["t_stat_lo"],
+        "p_value_lo": lo_full["p_value_lo"],
+        "lrv_ratio": lo_full["lrv_ratio"],
+        "psr": psr_full,
+        "dsr": dsr_info["dsr"],
+        "dsr_n_trials": dsr_info["n_trials"],
+        "sharpe_active_bar": sharpe_active_bar,
+        "sharpe_active_ann": sharpe_active_ann,
+        "sortino_ann": sortino_ann,
+        "max_drawdown": max_dd,
+        "max_drawdown_bps": max_dd * 1e4,
+        "calmar": calmar,
+        "es95_bar_bps": es95_bar_bps,
+        "active_ratio": active_ratio,
+        "n_active_bars": int(active_mask.sum()),
+        "n_trades": n_trades,
+        "trade_win_rate": trade_win_rate,
+        "avg_trade_pnl_bps": avg_trade_pnl_bps,
+        "avg_holding_bars": avg_holding_bars,
+        "median_holding_bars": median_holding_bars,
+        "turnover": total_turnover,
+        "ann_turnover": ann_turnover,
+        "decision_flip_rate": decision_flip_rate,
+        "position_flip_rate": pos_flip_rate,
+        "mean_one_way_cost_bps": mean_cost_bps,
     }
-    return out, metrics
-
-
-def run_naive_baseline(
-    p_naive: pd.Series,
-    *,
-    threshold: float,
-) -> pd.DataFrame:
-    decision = pd.Series("Widen", index=p_naive.index, name="decision", dtype="object")
-    decision.loc[p_naive.abs().gt(threshold)] = "Trade"
-    return pd.DataFrame({"decision": decision})
-
-
-def compare_strategies(
-    *,
-    p_naive: pd.Series,
-    p_debiased: pd.Series,
-    decision_gated: pd.Series,
-    m_t: pd.Series,
-    size_gated: pd.Series | None = None,
-    dynamic_cost_gated: pd.Series | None = None,
-    expected_edge_gated: pd.Series | None = None,
-    expected_cost_gated: pd.Series | None = None,
-    expected_net_gated: pd.Series | None = None,
-    freq: str,
-    cfg: BacktestConfig,
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    gated_log, gated_metrics = run_backtest(
-        p_debiased,
-        decision_gated,
-        m_t,
-        freq=freq,
-        cost_bps=cfg.cost_bps,
-        position_size=size_gated,
-        dynamic_cost_bps=dynamic_cost_gated,
-        position_mode=cfg.position_mode,
-        exit_on_widen=cfg.exit_on_widen,
-        exit_on_mean_reversion=cfg.exit_on_mean_reversion,
-        min_holding_bars=cfg.min_holding_bars,
-        max_holding_bars=cfg.max_holding_bars,
-        widen_floor_size=cfg.widen_floor_size,
-        expected_edge_bps=expected_edge_gated,
-        expected_cost_bps=expected_cost_gated,
-        expected_net_bps=expected_net_gated,
-    )
-    naive_signal = run_naive_baseline(p_naive, threshold=cfg.naive_threshold)
-    naive_log, naive_metrics = run_backtest(
-        p_naive,
-        naive_signal["decision"],
-        p_naive,
-        freq=freq,
-        cost_bps=cfg.cost_bps,
-        position_mode=cfg.position_mode,
-        exit_on_widen=cfg.exit_on_widen,
-        exit_on_mean_reversion=cfg.exit_on_mean_reversion,
-        min_holding_bars=cfg.min_holding_bars,
-        max_holding_bars=cfg.max_holding_bars,
-    )
-
-    metrics = pd.DataFrame(
-        [naive_metrics, gated_metrics],
-        index=["naive", "gated"],
-    )
-    metrics["is_active_strategy"] = (
-        pd.to_numeric(metrics.get("n_active_bars"), errors="coerce").fillna(0.0).gt(0.0).astype(int)
-    )
-    metrics["degenerate_no_trade"] = (
-        pd.to_numeric(metrics.get("turnover"), errors="coerce").fillna(0.0).le(0.0)
-        | pd.to_numeric(metrics.get("n_active_bars"), errors="coerce").fillna(0.0).le(0.0)
-    ).astype(int)
-    metrics["comparable_vs_naive"] = 1
-    if {"naive", "gated"}.issubset(set(metrics.index)):
-        naive_active = float(pd.to_numeric(metrics.loc["naive", "active_ratio"], errors="coerce"))
-        gated_active = float(pd.to_numeric(metrics.loc["gated", "active_ratio"], errors="coerce"))
-        comparable = int(
-            np.isfinite(naive_active)
-            and np.isfinite(gated_active)
-            and (naive_active > MIN_COMPARABLE_ACTIVE_RATIO)
-            and (gated_active > MIN_COMPARABLE_ACTIVE_RATIO)
-        )
-        metrics.loc["gated", "comparable_vs_naive"] = comparable
-    return metrics, gated_log, naive_log
-
-
-def export_metrics(metrics: pd.DataFrame, path: str | Path) -> Path:
-    output = Path(path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    metrics.to_csv(output, index=True)
-    return output
+    return trade_log, trades_df, metrics
