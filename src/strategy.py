@@ -1,822 +1,514 @@
+"""Carry- and cost-aware optimal control policy with hysteresis no-trade bands.
+
+Economic formulation:
+- Position q_t in [-1, 1]:
+    q_t > 0: ShortPremium (short BTCUSDC, long BTCUSDT)
+    q_t < 0: LongPremium  (long BTCUSDC, short BTCUSDT)
+- Expected gross directional return over holding horizon H_t (in bps):
+    mu_edge(t) = [dislocation_t * (1 - phi_t^{H_t}) + w_carry * (H_t / B_8h) * (F_USDC - F_USDT)] * 1e4
+  where phi_t is the causal rolling AR(1) persistence (strictly gated on phi > 0
+  so negative autocorrelation / bid-ask bounce is never misclassified as OU
+  reversion), and (F_USDC - F_USDT) is the latest realized 8h funding carry.
+- Optional non-parametric cross-check uses exact Pool-Adjacent-Violators (PAVA)
+  isotonic regression on strictly matured historical trades with hard
+  min_history enforcement (replacing biased np.maximum.accumulate).
+- Transaction-cost-aware Garleanu-Pedersen / Davis-Norman hysteresis deadband
+  separates {Enter, Hold, Flat, Risk-Off}, eliminating the legacy Widen
+  0.95 <-> 0.25 position sawtooth and matching round-trip cost accounting 1:1
+  with src/backtest.py.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
 import math
-import numpy as np
-import warnings
 
+import numpy as np
 import pandas as pd
 
-from src.thresholds import quantile_threshold
+from src.decomposition import infer_bar_minutes
 
 
 @dataclass(frozen=True)
 class StrategyConfig:
-    entry_k: float = 2.0
-    strict_notice_gating: bool = True
-    # Source used to define mispricing m_t inside pipeline:
-    # - "p_smooth": smoothed debiased premium (legacy default)
-    # - "p": raw debiased premium
-    # - "residual": p - p_smooth
-    m_t_source: str = "p_smooth"
-    t_widen_quantile: float = 0.80
-    chi_widen_quantile: float = 0.80
-    threshold_mode: str = "expanding"
-    threshold_min_periods: int = 120
-    threshold_window: int | None = None
-    hawkes_threshold_mode: str = "fixed"
-    hawkes_threshold_min_periods: int = 120
-    hawkes_threshold_window: int | None = None
-    hawkes_widen_quantile: float = 0.80
-    hawkes_risk_off_quantile: float = 0.95
-    hawkes_widen_threshold: float = 0.70
-    hawkes_risk_off_threshold: float = 0.85
-    confidence_floor: float = 0.10
-    confidence_ceiling: float = 1.00
-    event_confidence_penalty: float = 0.70
-    technical_stress_penalty: float = 0.70
-    usdt_concern_penalty: float = 0.50
-    hawkes_widen_penalty: float = 0.75
-    proxy_stress_threshold: float = 0.002
-    onchain_stress_threshold: float = 0.003
+    ou_window_hours: float = 168.0
+    ou_min_obs: int = 60
+    ou_phi_min: float = 0.05
+    ou_phi_max: float = 0.9985
+    horizon_min_minutes: float = 60.0
+    horizon_max_minutes: float = 4320.0
+    horizon_default_minutes: float = 2880.0
+    fx_reversion_weight: float = 1.0
+    carry_weight: float = 1.0
+    use_pava_edge: bool = False
+    pava_min_history: int = 120
+    pava_bins: int = 10
+    pava_refit_bars: int = 24
+    entry_cost_multiplier: float = 1.15
+    exit_edge_buffer_bps: float = 0.0
+    edge_buffer_bps: float = 0.50
+    risk_aversion_gamma: float = 1.0
+    rebalance_deadband: float = 0.35
+    min_trade_size: float = 0.15
+    stress_entry_multiplier: float = 1.75
+    stress_max_size: float = 0.50
+    self_exciting_max_size: float = 0.50
+    use_regime_gate: bool = True
+    use_depeg_gate: bool = True
+    use_self_exciting_gate: bool = False
+    max_holding_hours: float = 120.0
 
 
-@dataclass(frozen=True)
-class ExecutionUnifierConfig:
-    enabled: bool = False
-    slippage_curve_path: str = "reports/final/execution_slippage_vs_size.csv"
-    min_history: int = 120
-    min_regime_history: int = 60
-    edge_bins: int = 12
-    horizon_min_bars: int = 5
-    horizon_max_bars: int = 60
-    horizon_default_bars: int = 20
-    horizon_estimation_min_obs: int = 30
-    size_grid_step: float = 0.05
-    trade_min_size: float = 0.10
-    trade_edge_buffer_bps: float = 0.0
-    widen_floor_size: float = 0.25
-    spread_roundtrip_bps: float | None = None
-    fees_roundtrip_bps: float | None = None
-    fallback_linear_slippage_bps: float = 1.0
-    transient_cost_multiplier: float = 1.0
-    stress_cost_multiplier: float = 1.35
-    slippage_root: str = "BTC"
-    slippage_quote_preference: str = "USDT"
+def pava_isotonic_increasing(y: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
+    """Exact Pool-Adjacent-Violators Algorithm (PAVA) for non-decreasing isotonic regression."""
+    y_arr = np.asarray(y, dtype=np.float64)
+    n = y_arr.size
+    if n <= 1:
+        return y_arr.copy()
+    w_arr = np.ones(n, dtype=np.float64) if weights is None else np.maximum(np.asarray(weights, dtype=np.float64), 1e-12)
+
+    # Stack of pooled blocks: [weighted_sum, total_weight, start_idx, end_idx]
+    blocks: list[list[float]] = []
+    for i in range(n):
+        blocks.append([y_arr[i] * w_arr[i], w_arr[i], float(i), float(i)])
+        while len(blocks) >= 2:
+            b_prev = blocks[-2]
+            b_curr = blocks[-1]
+            if (b_prev[0] / b_prev[1]) > (b_curr[0] / b_curr[1]):
+                b_prev[0] += b_curr[0]
+                b_prev[1] += b_curr[1]
+                b_prev[3] = b_curr[3]
+                blocks.pop()
+            else:
+                break
+
+    out = np.empty(n, dtype=np.float64)
+    for wsum, wtot, start, end in blocks:
+        out[int(start) : int(end) + 1] = wsum / wtot
+    return out
 
 
-def _clip_penalty(value: float) -> float:
-    return float(np.clip(float(value), 0.0, 1.0))
-
-
-def _fallback_sigma_scale(m_t: pd.Series, *, min_periods: int = 20, floor: float = 1e-8) -> pd.Series:
-    abs_m = pd.to_numeric(m_t, errors="coerce").abs()
-    expanding_med = abs_m.expanding(min_periods=max(2, int(min_periods))).median().shift(1)
-    fallback = expanding_med.clip(lower=float(floor))
-    fallback = fallback.fillna(abs_m.expanding(min_periods=1).median().shift(1))
-    fallback = fallback.clip(lower=float(floor))
-    return fallback.rename("fallback_sigma_scale")
-
-
-def _size_grid(step: float) -> np.ndarray:
-    if not np.isfinite(step) or step <= 0.0:
-        step = 0.05
-    steps = int(np.ceil(1.0 / float(step)))
-    grid = np.linspace(0.0, 1.0, steps + 1)
-    return np.clip(grid, 0.0, 1.0)
-
-
-def _size_token(size: float) -> str:
-    return f"{int(round(float(size) * 100.0)):03d}"
-
-
-def _size_column_name(prefix: str, size: float) -> str:
-    return f"{prefix}_s{_size_token(size)}"
-
-
-def _estimate_ar1_rho(values: np.ndarray) -> float:
-    if values.size < 3:
-        return 0.0
-    centered = values - float(np.mean(values))
-    lag = centered[:-1]
-    den = float(np.dot(lag, lag))
-    if den <= 1e-20:
-        return 0.0
-    rho = float(np.dot(centered[1:], lag) / den)
-    if not np.isfinite(rho):
-        return 0.0
-    return float(np.clip(rho, -0.999, 0.999))
-
-
-def _estimate_adaptive_horizon_bars(m_t: pd.Series, cfg: ExecutionUnifierConfig) -> pd.Series:
-    values = pd.to_numeric(m_t, errors="coerce").to_numpy(dtype=float)
-    n = values.shape[0]
-    out = np.full(n, int(max(1, int(cfg.horizon_default_bars))), dtype=int)
-
-    h_min = int(max(1, int(cfg.horizon_min_bars)))
-    h_max = int(max(h_min, int(cfg.horizon_max_bars)))
-    h_default = int(np.clip(int(cfg.horizon_default_bars), h_min, h_max))
-    min_obs = int(max(3, int(cfg.horizon_estimation_min_obs)))
-
-    for t in range(n):
-        hist = values[:t]
-        finite = hist[np.isfinite(hist)]
-        if finite.size < min_obs:
-            out[t] = h_default
-            continue
-
-        rho = abs(_estimate_ar1_rho(finite))
-        if (not np.isfinite(rho)) or rho <= 1e-8 or rho >= 0.999:
-            out[t] = h_default
-            continue
-
-        denom = -math.log(rho)
-        if not np.isfinite(denom) or denom <= 1e-12:
-            out[t] = h_default
-            continue
-
-        half_life = float(math.log(2.0) / denom)
-        if not np.isfinite(half_life):
-            out[t] = h_default
-            continue
-
-        out[t] = int(np.clip(int(round(half_life)), h_min, h_max))
-
-    return pd.Series(out, index=m_t.index, name="edge_horizon_bars")
-
-
-def _fit_monotone_edge_curve(
-    abs_m_bps_samples: np.ndarray,
-    edge_samples_bps: np.ndarray,
+def fit_pava_edge_curve(
+    abs_signal_bps: np.ndarray,
+    realized_edge_bps: np.ndarray,
     *,
-    n_bins: int,
+    n_bins: int = 10,
 ) -> tuple[np.ndarray, np.ndarray]:
-    valid = np.isfinite(abs_m_bps_samples) & np.isfinite(edge_samples_bps)
-    x = abs_m_bps_samples[valid]
-    y = edge_samples_bps[valid]
-    if x.size == 0:
-        return np.array([], dtype=float), np.array([], dtype=float)
+    """Fit causal non-decreasing isotonic expected-edge curve via quantile binning + PAVA."""
+    valid = np.isfinite(abs_signal_bps) & np.isfinite(realized_edge_bps)
+    x = abs_signal_bps[valid]
+    y = realized_edge_bps[valid]
+    if x.size < 2:
+        return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
 
-    if x.size == 1:
-        return np.array([float(x[0])], dtype=float), np.array([float(y[0])], dtype=float)
-
-    bins = max(2, int(min(n_bins, x.size)))
-    q = np.linspace(0.0, 1.0, bins + 1)
-    edges = np.quantile(x, q)
-    edges = np.unique(edges)
-
+    bins = max(2, min(int(n_bins), x.size // 5))
+    edges = np.unique(np.quantile(x, np.linspace(0.0, 1.0, bins + 1)))
     if edges.size < 2:
-        x_med = float(np.median(x))
-        y_med = float(np.median(y))
-        return np.array([x_med], dtype=float), np.array([y_med], dtype=float)
+        return np.array([float(np.median(x))], dtype=np.float64), np.array([float(np.mean(y))], dtype=np.float64)
 
-    idx = np.searchsorted(edges, x, side="right") - 1
-    idx = np.clip(idx, 0, edges.size - 2)
-
+    idx = np.clip(np.searchsorted(edges, x, side="right") - 1, 0, edges.size - 2)
     x_bins: list[float] = []
     y_bins: list[float] = []
+    w_bins: list[float] = []
     for b in range(edges.size - 1):
         mask = idx == b
-        if not bool(mask.any()):
+        cnt = int(mask.sum())
+        if cnt == 0:
             continue
-        xb = float(np.median(x[mask]))
-        yb = float(np.median(y[mask]))
-        x_bins.append(xb)
-        y_bins.append(yb)
+        x_bins.append(float(np.median(x[mask])))
+        # Use trimmed / mean edge per bin (unbiased estimator, unlike running max)
+        y_bins.append(float(np.mean(y[mask])))
+        w_bins.append(float(cnt))
 
-    if len(x_bins) == 0:
-        return np.array([], dtype=float), np.array([], dtype=float)
+    if not x_bins:
+        return np.array([], dtype=np.float64), np.array([], dtype=np.float64)
 
-    x_arr = np.asarray(x_bins, dtype=float)
-    y_arr = np.asarray(y_bins, dtype=float)
+    x_arr = np.asarray(x_bins, dtype=np.float64)
+    y_arr = np.asarray(y_bins, dtype=np.float64)
+    w_arr = np.asarray(w_bins, dtype=np.float64)
     order = np.argsort(x_arr)
     x_arr = x_arr[order]
-    y_arr = y_arr[order]
-
-    y_monotone = np.maximum.accumulate(y_arr)
-    return x_arr, y_monotone
+    y_iso = pava_isotonic_increasing(y_arr[order], w_arr[order])
+    return x_arr, y_iso
 
 
-def _interp_monotone_curve(x: np.ndarray, y: np.ndarray, value: float) -> float:
-    if x.size == 0 or y.size == 0 or not np.isfinite(value):
-        return float("nan")
-    if x.size == 1:
-        return float(y[0])
-    return float(np.interp(float(value), x, y, left=y[0], right=y[-1]))
-
-
-def _invert_monotone_curve(x: np.ndarray, y: np.ndarray, target: float) -> float:
-    if x.size == 0 or y.size == 0 or not np.isfinite(target):
-        return float("nan")
-    if x.size == 1:
-        return float(x[0]) if float(y[0]) >= float(target) else float("nan")
-
-    y_unique: list[float] = []
-    x_unique: list[float] = []
-    for xi, yi in zip(x, y):
-        xi_f = float(xi)
-        yi_f = float(yi)
-        if len(y_unique) == 0:
-            y_unique.append(yi_f)
-            x_unique.append(xi_f)
-            continue
-        if yi_f > y_unique[-1]:
-            y_unique.append(yi_f)
-            x_unique.append(xi_f)
-        else:
-            x_unique[-1] = max(x_unique[-1], xi_f)
-
-    y_arr = np.asarray(y_unique, dtype=float)
-    x_arr = np.asarray(x_unique, dtype=float)
-
-    if target <= y_arr[0]:
-        return float(x_arr[0])
-    if target > y_arr[-1]:
-        return float("nan")
-    return float(np.interp(float(target), y_arr, x_arr))
-
-
-def _resolve_fixed_cost_bps(cfg: ExecutionUnifierConfig, *, base_cost_bps: float) -> float:
-    baseline = max(0.0, float(base_cost_bps))
-    spread = cfg.spread_roundtrip_bps
-    fees = cfg.fees_roundtrip_bps
-    spread_bps = 0.4 * baseline if spread is None else max(0.0, float(spread))
-    fees_bps = 0.6 * baseline if fees is None else max(0.0, float(fees))
-    return float(spread_bps + fees_bps)
-
-
-def _choose_slippage_curve(
-    slippage_curve: pd.DataFrame | None,
+def estimate_causal_ou_params(
+    dislocation: pd.Series,
     *,
-    root_hint: str,
-    quote_preference: str,
-) -> tuple[np.ndarray | None, np.ndarray | None, str]:
-    if slippage_curve is None or slippage_curve.empty:
-        return None, None, "fallback_linear"
-
-    frame = slippage_curve.copy()
-    if "book_walk_mean_bps" not in frame.columns:
-        return None, None, "fallback_linear"
-
-    frame["book_walk_mean_bps"] = pd.to_numeric(frame["book_walk_mean_bps"], errors="coerce")
-    frame = frame.loc[frame["book_walk_mean_bps"].notna()].copy()
-    if frame.empty:
-        return None, None, "fallback_linear"
-
-    if "root" in frame.columns:
-        root = str(root_hint).upper()
-        root_rows = frame.loc[frame["root"].astype(str).str.upper().eq(root)].copy()
-        if not root_rows.empty:
-            frame = root_rows
-
-    source = "slippage_curve"
-    if "quote" in frame.columns:
-        preferred_quote = str(quote_preference).upper()
-        quote_rows = frame.loc[frame["quote"].astype(str).str.upper().eq(preferred_quote)].copy()
-        if not quote_rows.empty:
-            frame = quote_rows
-            source = f"slippage_curve_{preferred_quote.lower()}"
-
-    if "dnl_median" in frame.columns:
-        frame["_size_raw"] = pd.to_numeric(frame["dnl_median"], errors="coerce").abs()
-    else:
-        frame["_size_raw"] = np.nan
-
-    if frame["_size_raw"].notna().any():
-        frame = frame.sort_values("_size_raw")
-    else:
-        frame = frame.sort_values("book_walk_mean_bps")
-
-    n = frame.shape[0]
-    if n == 1:
-        y_single = max(0.0, float(frame["book_walk_mean_bps"].iloc[0]))
-        return np.array([0.0, 1.0], dtype=float), np.array([0.0, y_single], dtype=float), source
-
-    y_raw = frame["book_walk_mean_bps"].to_numpy(dtype=float)
-    y_raw = np.where(np.isfinite(y_raw), np.maximum(y_raw, 0.0), np.nan)
-    if not np.isfinite(y_raw).any():
-        return None, None, "fallback_linear"
-
-    y_raw = pd.Series(y_raw).interpolate(limit_direction="both").fillna(0.0).to_numpy(dtype=float)
-    y_monotone = np.maximum.accumulate(y_raw)
-
-    x_native = np.linspace(0.0, 1.0, n)
-    x = np.linspace(0.0, 1.0, 21)
-    y = np.interp(x, x_native, y_monotone)
-    return x, y, source
-
-
-def _slippage_bps_at_size(size: float, x: np.ndarray | None, y: np.ndarray | None, fallback_linear_bps: float) -> float:
-    s = float(np.clip(size, 0.0, 1.0))
-    if x is None or y is None:
-        return float(max(0.0, float(fallback_linear_bps)) * s)
-    return float(np.interp(s, x, y, left=y[0], right=y[-1]))
-
-
-def _empty_unifier_frame(index: pd.Index, size_grid: np.ndarray, *, source: str = "disabled") -> pd.DataFrame:
-    out = pd.DataFrame(index=index)
-    out["edge_gross_bps"] = np.nan
-    out["edge_cost_bps_opt"] = np.nan
-    out["edge_net_bps_opt"] = np.nan
-    out["expected_net_pnl_opt_bps"] = 0.0
-    out["optimal_size"] = 0.0
-    out["break_even_premium_bps_opt"] = np.nan
-    out["edge_horizon_bars"] = np.nan
-    out["edge_model_source"] = source
-    out["cost_model_source"] = source
-    out["cost_regime_multiplier"] = np.nan
-    out["fixed_cost_bps"] = np.nan
-    for s in size_grid:
-        out[_size_column_name("expected_net_pnl_bps", float(s))] = np.nan
-        out[_size_column_name("break_even_premium_bps", float(s))] = np.nan
-    return out
-
-
-def _compute_execution_unifier(
-    *,
-    m_t: pd.Series,
-    premium: pd.Series | None,
-    regime: pd.Series,
-    cfg: ExecutionUnifierConfig,
-    base_cost_bps: float,
-    slippage_curve: pd.DataFrame | None = None,
+    bar_minutes: float,
+    cfg: StrategyConfig,
 ) -> pd.DataFrame:
-    size_grid = _size_grid(cfg.size_grid_step)
-    if (not cfg.enabled) or premium is None:
-        return _empty_unifier_frame(m_t.index, size_grid, source="disabled")
+    """Vectorized strictly causal rolling AR(1)/OU persistence phi_t and half-life H_t.
 
-    p = pd.to_numeric(premium.reindex(m_t.index), errors="coerce")
-    m = pd.to_numeric(m_t, errors="coerce")
-    reg = regime.reindex(m_t.index).astype(str)
+    Never applies abs(rho): negative autocorrelation (bid-ask bounce) yields
+    phi = NaN / reversion_fraction = 0 so noise bounce is not chased.
+    """
+    x = pd.to_numeric(dislocation, errors="coerce").astype(np.float64)
+    x_lag = x.shift(1)
 
-    horizon = _estimate_adaptive_horizon_bars(m, cfg)
-    horizon_vals = pd.to_numeric(horizon, errors="coerce").fillna(float(cfg.horizon_default_bars)).astype(int).to_numpy()
+    win_bars = max(20, int(round((cfg.ou_window_hours * 60.0) / max(bar_minutes, 1e-6))))
+    min_obs = min(win_bars, max(15, int(cfg.ou_min_obs)))
 
-    m_vals = m.to_numpy(dtype=float)
-    p_vals = p.to_numpy(dtype=float)
-    reg_vals = reg.to_numpy(dtype=object)
-    abs_m_bps = np.abs(m_vals) * 1e4
+    # Centered rolling covariance and variance shifted by 1 bar for strict causality
+    m_x = x.rolling(win_bars, min_periods=min_obs).mean().shift(1)
+    m_l = x_lag.rolling(win_bars, min_periods=min_obs).mean().shift(1)
+    m_xl = (x * x_lag).rolling(win_bars, min_periods=min_obs).mean().shift(1)
+    m_ll = (x_lag * x_lag).rolling(win_bars, min_periods=min_obs).mean().shift(1)
 
-    n = len(m_vals)
-    realized_edge = np.full(n, np.nan, dtype=float)
-    for i in range(n):
-        h_i = int(max(1, horizon_vals[i]))
-        j = i + h_i
-        if j >= n:
-            continue
-        if not (np.isfinite(m_vals[i]) and np.isfinite(p_vals[i]) and np.isfinite(p_vals[j])):
-            continue
-        sign_i = float(np.sign(m_vals[i]))
-        if sign_i == 0.0:
-            continue
-        realized_edge[i] = sign_i * (p_vals[i] - p_vals[j]) * 1e4
+    cov = m_xl - (m_x * m_l)
+    var = m_ll - (m_l * m_l)
+    phi_raw = pd.Series(np.nan, index=x.index, dtype="float64", name="ou_phi_raw")
+    valid_var = var.gt(1e-18) & cov.notna()
+    phi_raw.loc[valid_var] = cov.loc[valid_var] / var.loc[valid_var]
 
-    maturity_time = np.full(n, -1, dtype=int)
-    for i in range(n):
-        h_i = int(max(1, horizon_vals[i]))
-        maturity = i + h_i + 1
-        if maturity < n and np.isfinite(realized_edge[i]) and np.isfinite(abs_m_bps[i]):
-            maturity_time[i] = maturity
+    h_min = max(1, int(round(cfg.horizon_min_minutes / max(bar_minutes, 1e-6))))
+    h_max = max(h_min, int(round(cfg.horizon_max_minutes / max(bar_minutes, 1e-6))))
+    h_def = int(np.clip(int(round(cfg.horizon_default_minutes / max(bar_minutes, 1e-6))), h_min, h_max))
 
-    matured_at: dict[int, list[int]] = {}
-    for i, t_mature in enumerate(maturity_time):
-        if t_mature < 0:
-            continue
-        matured_at.setdefault(int(t_mature), []).append(i)
-
-    fixed_cost_bps = _resolve_fixed_cost_bps(cfg, base_cost_bps=base_cost_bps)
-    slip_x, slip_y, cost_source = _choose_slippage_curve(
-        slippage_curve,
-        root_hint=cfg.slippage_root,
-        quote_preference=cfg.slippage_quote_preference,
-    )
-
-    expected_opt = np.full(n, 0.0, dtype=float)
-    edge_gross = np.full(n, np.nan, dtype=float)
-    edge_cost_opt = np.full(n, np.nan, dtype=float)
-    edge_net_opt = np.full(n, np.nan, dtype=float)
-    size_opt = np.zeros(n, dtype=float)
-    be_opt = np.full(n, np.nan, dtype=float)
-    model_source = np.full(n, "insufficient_history", dtype=object)
-    cost_source_arr = np.full(n, cost_source, dtype=object)
-    regime_mult_arr = np.full(n, np.nan, dtype=float)
-
-    per_size_expected = {float(s): np.full(n, np.nan, dtype=float) for s in size_grid}
-    per_size_break_even = {float(s): np.full(n, np.nan, dtype=float) for s in size_grid}
-
-    matured_global: list[int] = []
-    matured_by_regime: dict[str, list[int]] = {}
-
-    min_history = int(max(10, int(cfg.min_history)))
-    min_regime_history = int(max(5, int(cfg.min_regime_history)))
+    phi_arr = phi_raw.to_numpy(dtype=np.float64)
+    n = phi_arr.size
+    horizon_bars = np.full(n, h_def, dtype=np.int64)
+    rev_frac = np.full(n, 0.5, dtype=np.float64)  # conservative warmup prior (1 half-life = 50% reversion)
 
     for t in range(n):
-        new_samples = matured_at.get(t, [])
-        if new_samples:
-            matured_global.extend(new_samples)
-            for i in new_samples:
-                key = str(reg_vals[i])
-                matured_by_regime.setdefault(key, []).append(i)
-
-        if not np.isfinite(abs_m_bps[t]):
+        p = phi_arr[t]
+        if not math.isfinite(p):
+            # Warmup prior: 2 half-lives = 75% expected convergence over default horizon
+            horizon_bars[t] = h_def
+            rev_frac[t] = 0.75
+            continue
+        if p <= cfg.ou_phi_min:
+            # Negative or near-zero autocorrelation: pure high-frequency bounce, not OU mean reversion
+            horizon_bars[t] = h_min
+            rev_frac[t] = 0.0
+            continue
+        if p >= cfg.ou_phi_max:
+            # Near unit-root drift: negligible expected mean reversion
+            horizon_bars[t] = h_max
+            rev_frac[t] = max(0.0, 1.0 - (cfg.ou_phi_max ** h_max))
             continue
 
-        if len(matured_global) == 0:
-            edge_est = 0.0
-            x_curve = np.array([], dtype=float)
-            y_curve = np.array([], dtype=float)
-            src = "insufficient_history"
+        # Target horizon = 2 * OU half-life (captures ~75% convergence to parity/equilibrium)
+        hl = math.log(2.0) / (-math.log(p))
+        h_t = int(np.clip(int(round(2.0 * hl)), h_min, h_max))
+        horizon_bars[t] = h_t
+        rev_frac[t] = float(np.clip(1.0 - (p ** h_t), 0.0, 0.90))
+
+    return pd.DataFrame(
+        {
+            "ou_phi": phi_raw,
+            "horizon_bars": horizon_bars.astype(np.int64),
+            "reversion_fraction": rev_frac,
+        },
+        index=x.index,
+    )
+
+
+def _compute_causal_pava_edge_bps(
+    dislocation: pd.Series,
+    basis_raw: pd.Series,
+    horizon_bars: pd.Series,
+    *,
+    cfg: StrategyConfig,
+) -> pd.Series:
+    """Causal PAVA isotonic expected reversion edge (in bps) with strict min_history."""
+    m = pd.to_numeric(dislocation, errors="coerce").to_numpy(dtype=np.float64)
+    p = pd.to_numeric(basis_raw, errors="coerce").to_numpy(dtype=np.float64)
+    h = pd.to_numeric(horizon_bars, errors="coerce").fillna(12).astype(np.int64).to_numpy()
+    abs_m_bps = np.abs(m) * 1e4
+    n = m.size
+
+    realized = np.full(n, np.nan, dtype=np.float64)
+    matured_at: dict[int, list[int]] = {}
+    for i in range(n):
+        hi = max(1, int(h[i]))
+        j = i + hi
+        mat = j + 1  # strictly causal: only visible after bar j closes
+        if mat < n and np.isfinite(m[i]) and np.isfinite(p[i]) and np.isfinite(p[j]) and m[i] != 0.0:
+            realized[i] = float(np.sign(m[i]) * (p[i] - p[j]) * 1e4)
+            matured_at.setdefault(mat, []).append(i)
+
+    out = np.zeros(n, dtype=np.float64)
+    matured: list[int] = []
+    min_hist = max(20, int(cfg.pava_min_history))
+    refit_step = max(1, int(cfg.pava_refit_bars))
+    x_curve = np.array([], dtype=np.float64)
+    y_curve = np.array([], dtype=np.float64)
+    last_fit = -refit_step
+
+    for t in range(n):
+        if t in matured_at:
+            matured.extend(matured_at[t])
+        if len(matured) < min_hist:
+            # Strictly enforce min_history: zero predicted edge until sufficient matured history
+            out[t] = 0.0
+            continue
+        if (t - last_fit) >= refit_step or x_curve.size == 0:
+            idx_arr = np.asarray(matured, dtype=np.int64)
+            x_curve, y_curve = fit_pava_edge_curve(abs_m_bps[idx_arr], realized[idx_arr], n_bins=cfg.pava_bins)
+            last_fit = t
+        if x_curve.size > 0 and np.isfinite(abs_m_bps[t]) and np.isfinite(m[t]) and m[t] != 0.0:
+            mag = float(np.interp(abs_m_bps[t], x_curve, y_curve, left=y_curve[0], right=y_curve[-1]))
+            out[t] = float(np.sign(m[t]) * mag)
+    return pd.Series(out, index=dislocation.index, dtype="float64", name="pava_edge_bps")
+
+
+def build_strategy_signals(
+    decomp: pd.DataFrame,
+    regimes: pd.DataFrame,
+    *,
+    one_way_cost_bps: pd.Series,
+    funding_diff_8h: pd.Series | None = None,
+    bar_freq: str | None = None,
+    cfg: StrategyConfig | None = None,
+    signal_series: pd.Series | None = None,
+) -> pd.DataFrame:
+    """Generate strictly causal target positions and actions via hysteresis control.
+
+    Parameters
+    ----------
+    decomp           : output of src.decomposition.decompose_premium
+    regimes          : output of src.regimes.build_regime_frame
+    one_way_cost_bps : exact per-bar one-way portfolio cost (bps), matching backtest 1:1
+    funding_diff_8h  : optional causal latest known 8h funding diff (F_USDC - F_USDT)
+                       (or 4-leg net funding diff for Track B)
+    bar_freq         : bar frequency string (e.g. '5min', '1min')
+    cfg              : StrategyConfig
+    signal_series    : optional override for mispricing signal (defaults to decomp['basis_smooth'],
+                       combined with depeg-gated fx_reversion_weight * decomp['fx_hat'] reversion)
+    """
+    cfg = cfg or StrategyConfig()
+    idx = decomp.index
+    bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
+    bars_per_8h = max(1.0, (8.0 * 60.0) / max(bar_minutes, 1e-6))
+
+    disloc = (
+        pd.to_numeric(signal_series.reindex(idx), errors="coerce")
+        if signal_series is not None
+        else pd.to_numeric(decomp["basis_smooth"], errors="coerce")
+    ).rename("signal_mispricing")
+    basis_vol_bps = pd.to_numeric(decomp["basis_vol"], errors="coerce").fillna(1e-4).to_numpy(dtype=np.float64) * 1e4
+
+    # Causal OU dynamics for idiosyncratic basis component
+    ou_df = estimate_causal_ou_params(disloc, bar_minutes=bar_minutes, cfg=cfg)
+    h_bars = ou_df["horizon_bars"].to_numpy(dtype=np.int64)
+    rev_frac = ou_df["reversion_fraction"].to_numpy(dtype=np.float64)
+
+    # Expected reversion edge from idiosyncratic basis (in bps, positive = ShortPremium q > 0)
+    if cfg.use_pava_edge:
+        basis_rev_bps = _compute_causal_pava_edge_bps(
+            disloc,
+            decomp["basis_raw"],
+            ou_df["horizon_bars"],
+            cfg=cfg,
+        ).to_numpy(dtype=np.float64)
+    else:
+        basis_rev_bps = disloc.to_numpy(dtype=np.float64) * rev_frac * 1e4
+
+    # Regime flags
+    depeg_arr = regimes["depeg_flag"].reindex(idx).fillna(False).astype(bool).to_numpy()
+    stress_arr = regimes["stress_flag"].reindex(idx).fillna(False).astype(bool).to_numpy()
+    se_widen_arr = regimes.get("self_exciting_widen", pd.Series(False, index=idx)).reindex(idx).fillna(False).astype(bool).to_numpy()
+    se_riskoff_arr = regimes.get("self_exciting_riskoff", pd.Series(False, index=idx)).reindex(idx).fillna(False).astype(bool).to_numpy()
+
+    # Stablecoin FX peg reversion component: strictly zeroed on Layer 1 depeg_flag
+    # (never force-zeroed on brief non-depeg Layer 2 volatility spikes, which only gate NEW entries!).
+    fx_w = float(cfg.fx_reversion_weight) if signal_series is None else 0.0
+    if fx_w > 0.0 and "fx_hat" in decomp.columns:
+        fx_hat_ser = pd.to_numeric(decomp["fx_hat"], errors="coerce")
+        ou_fx = estimate_causal_ou_params(fx_hat_ser, bar_minutes=bar_minutes, cfg=cfg)
+        fx_h = ou_fx["horizon_bars"].to_numpy(dtype=np.int64)
+        fx_rev_frac = ou_fx["reversion_fraction"].to_numpy(dtype=np.float64)
+        fx_phi_arr = ou_fx["ou_phi"].to_numpy(dtype=np.float64)
+        no_depeg_mask = ~(cfg.use_depeg_gate and depeg_arr) if isinstance(depeg_arr, bool) else (~depeg_arr if cfg.use_depeg_gate else np.ones(len(idx), dtype=bool))
+        fx_rev_bps = np.where(no_depeg_mask, fx_hat_ser.to_numpy(dtype=np.float64) * fx_rev_frac * 1e4, 0.0)
+        eff_h_bars = np.where(no_depeg_mask, np.maximum(h_bars, fx_h), h_bars)
+    else:
+        fx_rev_bps = np.zeros(len(idx), dtype=np.float64)
+        fx_phi_arr = np.full(len(idx), np.nan, dtype=np.float64)
+        eff_h_bars = h_bars
+
+    basis_phi_arr = ou_df["ou_phi"].to_numpy(dtype=np.float64)
+    rev_edge_bps = basis_rev_bps + fx_w * fx_rev_bps
+
+    # Real 8h funding-rate differential carry (strictly causal latest known rate)
+    if funding_diff_8h is not None:
+        f_diff = pd.to_numeric(funding_diff_8h.reindex(idx), errors="coerce").ffill().fillna(0.0).to_numpy(dtype=np.float64)
+    else:
+        f_diff = np.zeros(len(idx), dtype=np.float64)
+    carry_edge_bps = (eff_h_bars / bars_per_8h) * f_diff * 1e4
+
+    expected_edge_bps = rev_edge_bps + float(cfg.carry_weight) * carry_edge_bps
+
+    # Unified cost series (exact 1:1 round-trip = 2 * one_way_cost_bps; strictly causal)
+    c1_bps = pd.to_numeric(one_way_cost_bps.reindex(idx), errors="coerce").ffill().fillna(2.5).to_numpy(dtype=np.float64)
+    c1_bps = np.maximum(c1_bps, 0.0)
+    crt_bps = 2.0 * c1_bps
+
+    max_hold_bars = max(1, int(round((cfg.max_holding_hours * 60.0) / max(bar_minutes, 1e-6))))
+    gamma = max(float(cfg.risk_aversion_gamma), 0.1)
+    deadband = float(np.clip(cfg.rebalance_deadband, 0.0, 1.0))
+    min_size = float(np.clip(cfg.min_trade_size, 0.0, 1.0))
+
+    n = len(idx)
+    target_pos = np.zeros(n, dtype=np.float64)
+    unconstrained_target = np.zeros(n, dtype=np.float64)
+    entry_hurdle_bps = np.zeros(n, dtype=np.float64)
+    action = np.full(n, "Flat", dtype=object)
+
+    curr_pos = 0.0
+    hold_bars = 0
+
+    for t in range(n):
+        riskoff_t = (cfg.use_depeg_gate and depeg_arr[t]) or (cfg.use_self_exciting_gate and se_riskoff_arr[t])
+        stress_t = cfg.use_regime_gate and stress_arr[t]
+        se_widen_t = cfg.use_self_exciting_gate and se_widen_arr[t]
+
+        # Regime-adjusted entry hurdle and size cap (applies to NEW entries / scale-ups;
+        # does NOT panic-liquidate existing non-depeg trades during brief vol spikes!)
+        size_cap = 1.0
+        hurdle_mult = float(cfg.entry_cost_multiplier)
+        if stress_t:
+            size_cap = min(size_cap, float(np.clip(cfg.stress_max_size, 0.0, 1.0)))
+            hurdle_mult *= float(cfg.stress_entry_multiplier)
+        if se_widen_t:
+            size_cap = min(size_cap, float(np.clip(cfg.self_exciting_max_size, 0.0, 1.0)))
+            hurdle_mult *= float(cfg.stress_entry_multiplier)
+
+        hurdle_t = hurdle_mult * crt_bps[t] + float(cfg.edge_buffer_bps)
+        entry_hurdle_bps[t] = hurdle_t
+
+        edge_t = expected_edge_bps[t]
+        if not math.isfinite(edge_t):
+            edge_t = 0.0
+
+        # Exact stationary OU conditional std over horizon H:
+        #   sigma_H = sigma_1 * sqrt((1 - phi^{2H}) / (1 - phi^2))
+        # Bounded by stationary variance (fixes random-walk sqrt(H) over-scaling bug!).
+        phi_eff = fx_phi_arr[t] if (fx_w > 0.0 and math.isfinite(fx_phi_arr[t])) else basis_phi_arr[t]
+        if math.isfinite(phi_eff) and 0.05 < phi_eff < 0.998:
+            ou_var_mult = (1.0 - (phi_eff ** (2.0 * max(float(eff_h_bars[t]), 1.0)))) / max(1.0 - phi_eff * phi_eff, 1e-4)
+            ou_std_mult = math.sqrt(max(ou_var_mult, 1.0))
         else:
-            sample_idx_global = np.asarray(matured_global, dtype=int)
-            sample_idx_regime = np.asarray(matured_by_regime.get(str(reg_vals[t]), []), dtype=int)
+            ou_std_mult = min(math.sqrt(max(float(eff_h_bars[t]), 1.0)), 6.0)
+        sigma_h = max(min(ou_std_mult, 8.0) * max(basis_vol_bps[t], 0.5), 2.0)
+        q_star = float(np.clip(edge_t / (gamma * sigma_h), -size_cap, size_cap))
+        unconstrained_target[t] = q_star
 
-            if sample_idx_regime.size >= min_regime_history:
-                selected = sample_idx_regime
-                src = "regime"
-            else:
-                selected = sample_idx_global
-                src = "global_fallback"
-
-            if selected.size < min_history:
-                src = "insufficient_history"
-
-            x_curve, y_curve = _fit_monotone_edge_curve(
-                abs_m_bps[selected],
-                realized_edge[selected],
-                n_bins=cfg.edge_bins,
-            )
-            if x_curve.size == 0:
-                edge_est = 0.0
-                src = "insufficient_history"
-            else:
-                edge_est = _interp_monotone_curve(x_curve, y_curve, float(abs_m_bps[t]))
-                if not np.isfinite(edge_est):
-                    edge_est = 0.0
-
-        edge_gross[t] = float(edge_est)
-        model_source[t] = src
-
-        regime_is_stress = str(reg_vals[t]) == "stress"
-        regime_mult = float(cfg.stress_cost_multiplier if regime_is_stress else cfg.transient_cost_multiplier)
-        regime_mult_arr[t] = regime_mult
-
-        cost_grid: list[float] = []
-        net_grid: list[float] = []
-        break_even_grid: list[float] = []
-        for s in size_grid:
-            s_f = float(s)
-            slippage_bps = _slippage_bps_at_size(s_f, slip_x, slip_y, cfg.fallback_linear_slippage_bps)
-            cost_bps = float(fixed_cost_bps + regime_mult * slippage_bps)
-            cost_grid.append(cost_bps)
-            net_val = float(s_f * (edge_est - cost_bps))
-            net_grid.append(net_val)
-
-            be_val = _invert_monotone_curve(x_curve, y_curve, cost_bps)
-            break_even_grid.append(be_val)
-
-            per_size_expected[s_f][t] = net_val
-            per_size_break_even[s_f][t] = be_val
-
-        if len(net_grid) == 0:
+        if riskoff_t:
+            curr_pos = 0.0
+            hold_bars = 0
+            target_pos[t] = 0.0
+            action[t] = "Risk-Off"
             continue
 
-        best_idx = int(np.nanargmax(np.asarray(net_grid, dtype=float)))
-        best_size = float(size_grid[best_idx])
-        best_cost = float(cost_grid[best_idx])
-        best_expected = float(net_grid[best_idx])
-        best_net = float(edge_est - best_cost)
-
-        size_opt[t] = best_size
-        edge_cost_opt[t] = best_cost
-        expected_opt[t] = best_expected
-        edge_net_opt[t] = best_net
-        be_opt[t] = float(break_even_grid[best_idx])
-
-    out = pd.DataFrame(index=m_t.index)
-    out["edge_gross_bps"] = edge_gross
-    out["edge_cost_bps_opt"] = edge_cost_opt
-    out["edge_net_bps_opt"] = edge_net_opt
-    out["expected_net_pnl_opt_bps"] = expected_opt
-    out["optimal_size"] = size_opt
-    out["break_even_premium_bps_opt"] = be_opt
-    out["edge_horizon_bars"] = horizon.astype(float)
-    out["edge_model_source"] = pd.Series(model_source, index=m_t.index, dtype="object")
-    out["cost_model_source"] = pd.Series(cost_source_arr, index=m_t.index, dtype="object")
-    out["cost_regime_multiplier"] = regime_mult_arr
-    out["fixed_cost_bps"] = float(fixed_cost_bps)
-
-    for s in size_grid:
-        s_f = float(s)
-        out[_size_column_name("expected_net_pnl_bps", s_f)] = per_size_expected[s_f]
-        out[_size_column_name("break_even_premium_bps", s_f)] = per_size_break_even[s_f]
-
-    return out
-
-
-def compute_widen_flag(
-    T_t: pd.Series,
-    chi_t: pd.Series,
-    *,
-    t_quantile: float = 0.80,
-    chi_quantile: float = 0.80,
-    threshold_mode: str = "expanding",
-    threshold_min_periods: int = 120,
-    threshold_window: int | None = None,
-) -> pd.DataFrame:
-    t_thr = quantile_threshold(
-        T_t,
-        t_quantile,
-        mode=threshold_mode,
-        min_periods=threshold_min_periods,
-        window=threshold_window,
-        shift=1,
-        name="t_widen_threshold",
-    )
-    chi_thr = quantile_threshold(
-        chi_t,
-        chi_quantile,
-        mode=threshold_mode,
-        min_periods=threshold_min_periods,
-        window=threshold_window,
-        shift=1,
-        name="chi_widen_threshold",
-    )
-    widen_flag = (T_t.ge(t_thr) | chi_t.ge(chi_thr)).fillna(False).rename("widen_flag")
-    return pd.concat([t_thr, chi_thr, widen_flag], axis=1)
-
-
-def classify_stress_source(
-    *,
-    regime: pd.Series,
-    depeg_flag: pd.Series,
-    stablecoin_proxy: pd.Series | None = None,
-    onchain_proxy: pd.Series | None = None,
-    onchain_usdc_minus_1: pd.Series | None = None,
-    onchain_usdt_minus_1: pd.Series | None = None,
-    proxy_threshold: float = 0.002,
-    onchain_threshold: float = 0.003,
-) -> pd.Series:
-    idx = regime.index
-    source = pd.Series("none", index=idx, name="stress_source", dtype="object")
-    stress_like = regime.eq("stress").fillna(False) | depeg_flag.fillna(False).astype(bool)
-
-    proxy_thr = abs(float(proxy_threshold))
-    onchain_thr = abs(float(onchain_threshold))
-
-    if stablecoin_proxy is not None:
-        proxy = pd.to_numeric(stablecoin_proxy, errors="coerce").reindex(idx)
-        source.loc[stress_like & proxy.ge(proxy_thr)] = "usdc_depeg_stress"
-        source.loc[stress_like & proxy.le(-proxy_thr)] = "usdt_backing_concern"
-
-    if onchain_proxy is not None:
-        proxy = pd.to_numeric(onchain_proxy, errors="coerce").reindex(idx)
-        source.loc[stress_like & proxy.ge(proxy_thr)] = "usdc_depeg_stress"
-        source.loc[stress_like & proxy.le(-proxy_thr)] = "usdt_backing_concern"
-
-    if onchain_usdc_minus_1 is not None and onchain_usdt_minus_1 is not None:
-        usdc_dev = pd.to_numeric(onchain_usdc_minus_1, errors="coerce").reindex(idx)
-        usdt_dev = pd.to_numeric(onchain_usdt_minus_1, errors="coerce").reindex(idx)
-        usdc_dom = usdc_dev.abs().ge(usdt_dev.abs())
-        usdt_dom = usdt_dev.abs().gt(usdc_dev.abs())
-        usdc_stress = stress_like & usdc_dev.le(-onchain_thr) & usdc_dom
-        usdt_stress = stress_like & usdt_dev.le(-onchain_thr) & usdt_dom
-        source.loc[usdc_stress] = "usdc_depeg_stress"
-        source.loc[usdt_stress] = "usdt_backing_concern"
-
-    source.loc[stress_like & source.eq("none")] = "technical_flow_imbalance"
-    return source
-
-
-def _build_confidence(
-    *,
-    m_t: pd.Series,
-    entry_threshold: pd.Series,
-    trade_signal: pd.Series,
-    event: pd.Series | None,
-    stress_source: pd.Series,
-    hawkes_widen_signal: pd.Series,
-    cfg: StrategyConfig,
-) -> pd.Series:
-    ratio = pd.Series(np.nan, index=m_t.index, dtype="float64")
-    denom = pd.to_numeric(entry_threshold, errors="coerce")
-    numer = pd.to_numeric(m_t, errors="coerce").abs()
-    valid = denom.gt(0.0) & denom.notna() & numer.notna()
-    ratio.loc[valid] = numer.loc[valid] / denom.loc[valid]
-
-    margin = ratio.sub(1.0).clip(lower=0.0)
-    base = pd.Series(1.0 - np.exp(-margin.to_numpy(dtype=float)), index=m_t.index, dtype="float64")
-    base = base.clip(lower=0.0, upper=1.0).fillna(0.0)
-
-    penalty = pd.Series(1.0, index=m_t.index, dtype="float64")
-    if event is not None:
-        event_flag = event.astype(bool).reindex(m_t.index).fillna(False)
-        penalty.loc[event_flag] *= _clip_penalty(cfg.event_confidence_penalty)
-    penalty.loc[stress_source.eq("technical_flow_imbalance")] *= _clip_penalty(cfg.technical_stress_penalty)
-    penalty.loc[stress_source.eq("usdt_backing_concern")] *= _clip_penalty(cfg.usdt_concern_penalty)
-    penalty.loc[hawkes_widen_signal.astype(bool).reindex(m_t.index).fillna(False)] *= _clip_penalty(
-        cfg.hawkes_widen_penalty
-    )
-    penalty = penalty.clip(lower=0.0, upper=1.0)
-
-    confidence = (base * penalty).clip(lower=0.0, upper=1.0)
-    trade_mask = trade_signal.astype(bool).reindex(m_t.index).fillna(False)
-    floor = float(np.clip(cfg.confidence_floor, 0.0, 1.0))
-    ceil = float(np.clip(cfg.confidence_ceiling, floor, 1.0))
-    confidence.loc[trade_mask] = confidence.loc[trade_mask].clip(lower=floor, upper=ceil)
-    confidence.loc[~trade_mask] = 0.0
-    return confidence.rename("confidence_score")
-
-
-def build_decisions(
-    *,
-    m_t: pd.Series,
-    T_t: pd.Series,
-    chi_t: pd.Series,
-    sigma_hat: pd.Series | None = None,
-    regime: pd.Series,
-    depeg_flag: pd.Series,
-    event: pd.Series | None = None,
-    stablecoin_proxy: pd.Series | None = None,
-    onchain_proxy: pd.Series | None = None,
-    onchain_usdc_minus_1: pd.Series | None = None,
-    onchain_usdt_minus_1: pd.Series | None = None,
-    n_t: pd.Series | None = None,
-    premium: pd.Series | None = None,
-    slippage_curve: pd.DataFrame | None = None,
-    execution_unifier_cfg: ExecutionUnifierConfig | None = None,
-    base_cost_bps: float = 1.0,
-    cfg: StrategyConfig,
-) -> pd.DataFrame:
-    depeg = depeg_flag.fillna(False).astype(bool).rename("depeg_flag")
-
-    widen_frame = compute_widen_flag(
-        T_t,
-        chi_t,
-        t_quantile=cfg.t_widen_quantile,
-        chi_quantile=cfg.chi_widen_quantile,
-        threshold_mode=cfg.threshold_mode,
-        threshold_min_periods=cfg.threshold_min_periods,
-        threshold_window=cfg.threshold_window,
-    )
-    widen_flag = widen_frame["widen_flag"].astype(bool)
-    sigma_scale = pd.Series(np.nan, index=m_t.index, dtype="float64")
-    if sigma_hat is not None:
-        sigma_scale = pd.to_numeric(sigma_hat, errors="coerce").rename("sigma_scale")
-    sigma_fallback = _fallback_sigma_scale(m_t)
-    sigma_scale = sigma_scale.where(sigma_scale.gt(0.0), sigma_fallback)
-    entry_threshold = (cfg.entry_k * T_t * sigma_scale).rename("entry_threshold")
-
-    decision = pd.Series("Widen", index=m_t.index, name="decision", dtype="object")
-    side = pd.Series("Flat", index=m_t.index, name="trade_side", dtype="object")
-    trade_signal = (m_t.abs().gt(entry_threshold)) & entry_threshold.notna()
-
-    stress_source = classify_stress_source(
-        regime=regime,
-        depeg_flag=depeg,
-        stablecoin_proxy=stablecoin_proxy,
-        onchain_proxy=onchain_proxy,
-        onchain_usdc_minus_1=onchain_usdc_minus_1,
-        onchain_usdt_minus_1=onchain_usdt_minus_1,
-        proxy_threshold=cfg.proxy_stress_threshold,
-        onchain_threshold=cfg.onchain_stress_threshold,
-    )
-    usdc_stress = stress_source.eq("usdc_depeg_stress")
-    usdt_concern = stress_source.eq("usdt_backing_concern")
-    technical_flow = stress_source.eq("technical_flow_imbalance")
-
-    riskoff = depeg.copy()
-    riskoff_reason = pd.Series("none", index=m_t.index, name="riskoff_reason", dtype="object")
-    riskoff_reason.loc[depeg] = "depeg_flag"
-    hawkes_widen_threshold = pd.Series(np.nan, index=m_t.index, name="hawkes_widen_threshold", dtype="float64")
-    hawkes_riskoff_threshold = pd.Series(
-        np.nan, index=m_t.index, name="hawkes_riskoff_threshold", dtype="float64"
-    )
-    hawkes_widen_signal = pd.Series(False, index=m_t.index, name="hawkes_widen_signal")
-    hawkes_riskoff_signal = pd.Series(False, index=m_t.index, name="hawkes_riskoff_signal")
-    if n_t is not None:
-        if cfg.hawkes_threshold_mode == "fixed":
-            hawkes_widen_threshold = pd.Series(
-                cfg.hawkes_widen_threshold,
-                index=m_t.index,
-                name="hawkes_widen_threshold",
-                dtype="float64",
-            )
-            hawkes_riskoff_threshold = pd.Series(
-                cfg.hawkes_risk_off_threshold,
-                index=m_t.index,
-                name="hawkes_riskoff_threshold",
-                dtype="float64",
-            )
+        if curr_pos == 0.0:
+            # Flat -> Enter only if directional edge clears full round-trip hurdle + buffer
+            if abs(edge_t) > hurdle_t and abs(q_star) >= min_size:
+                curr_pos = q_star
+                hold_bars = 1
+                action[t] = "Enter"
+            else:
+                curr_pos = 0.0
+                hold_bars = 0
+                action[t] = "Flat"
         else:
-            hawkes_widen_threshold = quantile_threshold(
-                n_t.astype(float),
-                cfg.hawkes_widen_quantile,
-                mode=cfg.hawkes_threshold_mode,
-                min_periods=cfg.hawkes_threshold_min_periods,
-                window=cfg.hawkes_threshold_window,
-                shift=1,
-                name="hawkes_widen_threshold",
-            )
-            hawkes_riskoff_threshold = quantile_threshold(
-                n_t.astype(float),
-                cfg.hawkes_risk_off_quantile,
-                mode=cfg.hawkes_threshold_mode,
-                min_periods=cfg.hawkes_threshold_min_periods,
-                window=cfg.hawkes_threshold_window,
-                shift=1,
-                name="hawkes_riskoff_threshold",
-            )
-            hawkes_riskoff_threshold = pd.concat(
-                [hawkes_riskoff_threshold, hawkes_widen_threshold], axis=1
-            ).max(axis=1).rename("hawkes_riskoff_threshold")
+            side = 1.0 if curr_pos > 0.0 else -1.0
+            aligned_edge = side * edge_t
 
-        hawkes_widen_signal = n_t.ge(hawkes_widen_threshold).fillna(False).rename("hawkes_widen_signal")
-        hawkes_riskoff_signal = n_t.ge(hawkes_riskoff_threshold).fillna(False).rename("hawkes_riskoff_signal")
-        riskoff = riskoff | hawkes_riskoff_signal
-        riskoff_reason.loc[hawkes_riskoff_signal & ~depeg] = "hawkes_riskoff"
-    riskoff = riskoff.fillna(False).rename("riskoff_flag")
-    decision.loc[riskoff] = "Risk-off"
+            # Exit on time stop or full convergence / sign reversal of expected edge
+            if hold_bars >= max_hold_bars or aligned_edge <= -float(cfg.exit_edge_buffer_bps):
+                curr_pos = 0.0
+                hold_bars = 0
+                action[t] = "Flat"
+            else:
+                # Transaction-cost-optimal hysteresis (Davis-Norman no-trade band):
+                # Hold position size constant during convergence (avoiding costly
+                # mid-trade scale-down/scale-up churn). Only scale UP in calm regimes
+                # if target jump exceeds deadband AND aligned edge clears full RT cost.
+                if not (stress_t or se_widen_t):
+                    desired = side * min(abs(q_star), size_cap) if (q_star * side > 0.0) else curr_pos
+                    if (abs(desired) - abs(curr_pos)) >= deadband and aligned_edge > hurdle_t:
+                        curr_pos = desired
+                hold_bars += 1
+                action[t] = "Hold"
 
-    stress_widen = ((usdc_stress | usdt_concern | technical_flow) & (~riskoff)).rename("stress_widen_flag")
-    widen = (~riskoff) & (widen_flag | stress_widen | hawkes_widen_signal)
-    decision.loc[widen] = "Widen"
+        target_pos[t] = curr_pos
 
-    unifier_cfg = execution_unifier_cfg or ExecutionUnifierConfig()
-    unifier_frame = _compute_execution_unifier(
-        m_t=m_t,
-        premium=premium,
-        regime=regime,
-        cfg=unifier_cfg,
-        base_cost_bps=base_cost_bps,
-        slippage_curve=slippage_curve,
+    return pd.DataFrame(
+        {
+            "signal_mispricing": disloc,
+            "ou_phi": ou_df["ou_phi"],
+            "horizon_bars": ou_df["horizon_bars"],
+            "reversion_fraction": ou_df["reversion_fraction"],
+            "rev_edge_bps": rev_edge_bps,
+            "carry_edge_bps": carry_edge_bps,
+            "expected_edge_bps": expected_edge_bps,
+            "one_way_cost_bps": c1_bps,
+            "round_trip_cost_bps": crt_bps,
+            "entry_hurdle_bps": entry_hurdle_bps,
+            "unconstrained_target": unconstrained_target,
+            "target_position": target_pos,
+            "action": action,
+        },
+        index=idx,
     )
 
-    base_trade_gate = (~riskoff) & (~widen)
-    if bool(unifier_cfg.enabled) and premium is not None:
-        expected_opt = pd.to_numeric(unifier_frame["expected_net_pnl_opt_bps"], errors="coerce").fillna(0.0)
-        optimal_size = pd.to_numeric(unifier_frame["optimal_size"], errors="coerce").clip(lower=0.0, upper=1.0)
-        trade_min = float(np.clip(unifier_cfg.trade_min_size, 0.0, 1.0))
-        edge_buffer_bps = float(max(0.0, unifier_cfg.trade_edge_buffer_bps))
-        net_edge_trade = expected_opt.gt(edge_buffer_bps) & optimal_size.ge(trade_min) & m_t.notna()
-        trade = base_trade_gate & net_edge_trade
-    else:
-        trade = base_trade_gate & trade_signal
 
-    if bool(cfg.strict_notice_gating):
-        trade = trade & trade_signal
+def build_naive_signals(
+    p_raw: pd.Series,
+    *,
+    entry_bps: float = 10.0,
+    exit_bps: float = 0.0,
+    depeg_flag: pd.Series | None = None,
+) -> pd.DataFrame:
+    """Simple stateful fixed-threshold mean-reversion benchmark on p_raw.
 
-    decision.loc[trade] = "Trade"
-
-    side.loc[trade & m_t.gt(0)] = "ShortPremium"
-    side.loc[trade & m_t.lt(0)] = "LongPremium"
-
-    confidence = _build_confidence(
-        m_t=m_t,
-        entry_threshold=entry_threshold,
-        trade_signal=trade,
-        event=event,
-        stress_source=stress_source,
-        hawkes_widen_signal=hawkes_widen_signal,
-        cfg=cfg,
+    If ``depeg_flag`` is provided, immediately flattens to Risk-Off on depeg
+    (used for the +depeg_gate ablation step).
+    """
+    p_bps = pd.to_numeric(p_raw, errors="coerce").to_numpy(dtype=np.float64) * 1e4
+    depeg = (
+        depeg_flag.reindex(p_raw.index).fillna(False).astype(bool).to_numpy()
+        if depeg_flag is not None
+        else np.zeros(p_bps.size, dtype=bool)
     )
+    entry = abs(float(entry_bps))
+    exit_thr = float(exit_bps)
 
-    if bool(unifier_cfg.enabled) and premium is not None:
-        position_size = pd.Series(0.0, index=m_t.index, dtype="float64")
-        optimal_size = pd.to_numeric(unifier_frame["optimal_size"], errors="coerce").clip(lower=0.0, upper=1.0)
-        widen_floor = float(np.clip(unifier_cfg.widen_floor_size, 0.0, 1.0))
-        position_size.loc[trade] = optimal_size.loc[trade]
-        position_size.loc[(~riskoff) & (~trade)] = widen_floor
-        position_size = position_size.rename("position_size")
-    else:
-        position_size = confidence.rename("position_size")
+    n = p_bps.size
+    pos = np.zeros(n, dtype=np.float64)
+    action = np.full(n, "Flat", dtype=object)
+    curr = 0.0
 
-    trade_count = int(trade.sum())
-    if trade_count == 0 and m_t.notna().any():
-        warnings.warn(
-            "No Trade decisions were generated for this run (all bars gated to Widen/Risk-off). "
-            "Review entry_k and widen quantiles if this is unintended.",
-            stacklevel=2,
-        )
+    for t in range(n):
+        if depeg[t]:
+            curr = 0.0
+            pos[t] = 0.0
+            action[t] = "Risk-Off"
+            continue
 
-    return pd.concat(
-        [
-            entry_threshold,
-            sigma_scale.rename("sigma_scale"),
-            widen_frame,
-            hawkes_widen_threshold,
-            hawkes_riskoff_threshold,
-            hawkes_widen_signal,
-            hawkes_riskoff_signal,
-            stress_source,
-            riskoff_reason,
-            riskoff,
-            stress_widen,
-            trade_signal.rename("trade_signal"),
-            confidence,
-            unifier_frame,
-            position_size,
-            decision,
-            side,
-        ],
-        axis=1,
-    )
+        val = p_bps[t]
+        if not math.isfinite(val):
+            pos[t] = curr
+            action[t] = "Hold" if curr != 0.0 else "Flat"
+            continue
+
+        if curr == 0.0:
+            if val > entry:
+                curr = 1.0  # ShortPremium
+                action[t] = "Enter"
+            elif val < -entry:
+                curr = -1.0  # LongPremium
+                action[t] = "Enter"
+            else:
+                action[t] = "Flat"
+        else:
+            if (curr > 0.0 and val <= exit_thr) or (curr < 0.0 and val >= -exit_thr):
+                curr = 0.0
+                action[t] = "Flat"
+            else:
+                action[t] = "Hold"
+        pos[t] = curr
+
+    return pd.DataFrame({"target_position": pos, "action": action}, index=p_raw.index)

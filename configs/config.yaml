@@ -1,151 +1,124 @@
 project:
-  name: Crypto Premium Regime Gating
-  version: v5
+  name: Crypto-Premium-Regime-Gating
+  version: "2.0"
+
 data:
-  resample_rule: 1min
-  ffill_limit: 2
-  sanitize_single_bar_spikes: true
-  single_bar_spike_jump_log: 0.015
-  single_bar_spike_reversion_log: 0.003
-  single_bar_spike_counterpart_max_log: 0.002
-  single_bar_spike_min_cross_pairs: 1
-  price_matrix_path: data/processed/episodes/bybit_usdc_depeg_2023/prices_matrix.csv
-data_sources:
-  binance: https://data.binance.vision/?prefix=data/
-  gateio: https://www.gate.com/developer/historical_quotes
-  bybit: https://www.bybit.com/derivatives/en/history-data
-  okx_trades_template: https://www.okx.com/cdn/okex/traderecords/trades/monthly/YYYYMM/allfuture-trades-YYYY-MM-DD.zip
-  okx_funding_template: https://www.okx.com/cdn/okex/traderecords/swaprate/monthly/YYYYMM/allswaprate-swaprate-YYYY-MM-DD.zip
-premium:
-  target_usdc_symbol: BTCUSDC-PERP
-  target_usdt_symbol: BTCUSDT-PERP
-  auto_resolve_target_pair: true
-  allow_synthetic_usdc_from_usdt: true
-  allow_target_pair_as_proxy: false
-  fail_on_missing_proxy: true
-  proxy_method: median
-  pw_window: 12h
-  pw_min_period_fraction: 0.5
-  pw_rho_clip: 0.98
-  pw_fallback_to_median: true
-  depeg_delta_log: 0.002
-  depeg_min_consecutive: 5
-  proxy_pairs:
-  - - ETHUSDC-PERP
-    - ETHUSDT-PERP
-  - - SOLUSDC-PERP
-    - SOLUSDT-PERP
-  - - BNBUSDC-PERP
-    - BNBUSDT-PERP
-onchain:
-  enabled: true
-  fail_closed_on_error: true
-  provider: defillama
-  stablecoin_prices_url: https://stablecoins.llama.fi/stablecoinprices
-  usdc_key: usd-coin
-  usdt_key: tether
-  cache_path: data/processed/onchain/defillama_stablecoinprices.csv
-  cache_max_age_hours: 24
-  request_timeout_sec: 40
-  intraday_lag_days: 1
-  max_source_age_hours: 48
-  depeg_delta_log: 0.005
-  depeg_min_consecutive: 1
-  divergence_alert_log: 0.001
-robust_filter:
-  window: 1h
-  z_threshold: 3.0
-  sigma_floor: 1.0e-06
-  min_period_fraction: 0.25
-statmech:
-  window: 1h
-  entropy_bins: 17
-  entropy_clip: 6.0
-  min_period_fraction: 0.25
+  default_dataset: data/fixtures/bybit_svb_depeg_2023_5m.parquet
+  target_asset: BTC
+  proxy_assets:
+    - ETH
+    - SOL
+    - BNB
+  quote_a: USDC
+  quote_b: USDT
+
+decomposition:
+  fx_source: kalman_fused # kalman_fused | xsec_median | spot_if_available
+  use_spot_fx_in_kalman: true
+  kalman_fx_q: 1.0e-10
+  kalman_fx_r_proxy: 2.5e-8
+  kalman_fx_r_spot: 4.0e-9
+  kalman_fx_adapt_z: 3.0
+  kalman_basis_q: 2.5e-9
+  kalman_basis_r: 2.5e-8
+  kalman_basis_adapt_z: 3.5
+  equilibrium_halflife_hours: 6.0
+  vol_halflife_hours: 1.0
+  sigma_floor: 1.0e-5
+
 regimes:
-  weight_temperature: 0.45
-  weight_susceptibility: 0.45
-  weight_entropy: 0.1
-  smooth_span: 60
-  cp_window: 30
-  stress_quantile: 0.95
-  recovery_quantile: 0.6
-  cp_quantile: 0.9
-  threshold_mode: expanding
-  threshold_min_periods: 120
-  zscore_mode: expanding
-  zscore_min_periods: 120
-  zscore_window:
-  zscore_scale_floor: 1.0e-12
-hawkes:
-  enabled: false
-  warmup: 48h
-  rolling_window: 12h
-  refit_interval: 30min
-  stability_epsilon: 0.01
-  min_events_for_fit: 20
-  auto_warmup_fraction: 0.35
-  auto_min_warmup: 4h
-  auto_adjust_min_events: true
-  auto_min_events_floor: 5
-  quality_min_refits: 3
-  quality_min_unique_n: 5
-  quality_min_n_std: 0.005
-  quality_min_fit_ok_ratio: 0.2
+  # Layer 1: Zero-lag physical stablecoin depeg circuit breaker
+  # Normal USDC/USDT mint-redeem flow band is +/-0..35 bps; >=50 bps sustained or >=100 bps shock = structural depeg
+  depeg_delta_bps: 50.0
+  depeg_severe_bps: 100.0
+  depeg_min_minutes: 10.0
+  depeg_recover_bps: 25.0
+  depeg_cooldown_minutes: 60.0
+  # Layer 2: Causal vol-ratio + two-sided CUSUM + 2-state Markov filter
+  vol_fast_halflife_hours: 0.5
+  vol_slow_halflife_hours: 12.0
+  vol_ratio_enter: 2.25
+  vol_ratio_exit: 1.50
+  cusum_var_k: 0.50
+  cusum_var_h: 18.0
+  cusum_mean_k: 0.50
+  cusum_mean_h: 12.0
+  markov_p00: 0.995
+  markov_p11: 0.975
+  markov_stress_vol_mult: 2.5
+  markov_enter_prob: 0.80
+  markov_exit_prob: 0.35
+  # Layer 3: Self-exciting shock clustering (INGARCH + fixed bar-unit Hawkes)
+  event_z_threshold: 2.0
+  enable_ingarch: true
+  ingarch_window_hours: 96.0
+  ingarch_refit_hours: 12.0
+  ingarch_min_events: 10
+  ingarch_widen_n: 0.65
+  ingarch_riskoff_n: 0.85
+  enable_hawkes: true
+  hawkes_warmup_hours: 24.0
+  hawkes_window_hours: 72.0
+  hawkes_refit_hours: 8.0
+  hawkes_min_events: 8
+  hawkes_stability_epsilon: 0.02
+  hawkes_widen_n: 0.65
+  hawkes_riskoff_n: 0.85
+
 strategy:
-  entry_k: 0.5
-  strict_notice_gating: true
-  m_t_source: p
-  t_widen_quantile: 0.99
-  chi_widen_quantile: 0.99
-  confidence_floor: 0.1
-  confidence_ceiling: 1.0
-  event_confidence_penalty: 0.7
-  technical_stress_penalty: 0.7
-  usdt_concern_penalty: 0.5
-  hawkes_widen_penalty: 0.75
-  proxy_stress_threshold: 0.002
-  onchain_stress_threshold: 0.003
-  threshold_mode: expanding
-  threshold_min_periods: 120
-  hawkes_threshold_mode: expanding
-  hawkes_threshold_min_periods: 120
-  hawkes_widen_quantile: 0.8
-  hawkes_risk_off_quantile: 0.95
-  hawkes_widen_threshold: 0.7
-  hawkes_risk_off_threshold: 0.85
-execution_unifier:
-  enabled: true
-  slippage_curve_path: reports/final/execution_slippage_vs_size.csv
-  min_history: 120
-  min_regime_history: 60
-  edge_bins: 12
-  horizon_min_bars: 5
-  horizon_max_bars: 60
-  horizon_default_bars: 20
-  horizon_estimation_min_obs: 30
-  size_grid_step: 0.05
-  trade_min_size: 0.2
-  trade_edge_buffer_bps: 0.1
-  widen_floor_size: 0.25
-  spread_roundtrip_bps:
-  fees_roundtrip_bps:
-  fallback_linear_slippage_bps: 1.0
-  transient_cost_multiplier: 1.0
-  stress_cost_multiplier: 1.35
-  slippage_root: BTC
-  slippage_quote_preference: USDT
+  ou_window_hours: 168.0
+  ou_min_obs: 60
+  ou_phi_min: 0.05
+  ou_phi_max: 0.9985
+  horizon_min_minutes: 60.0
+  horizon_max_minutes: 4320.0
+  horizon_default_minutes: 2880.0
+  fx_reversion_weight: 1.0
+  carry_weight: 1.0
+  use_pava_edge: false
+  pava_min_history: 120
+  pava_bins: 10
+  entry_cost_multiplier: 1.15
+  exit_edge_buffer_bps: 0.0
+  edge_buffer_bps: 0.50
+  risk_aversion_gamma: 1.0
+  rebalance_deadband: 0.35
+  stress_entry_multiplier: 1.75
+  stress_max_size: 0.50
+  self_exciting_max_size: 0.50
+  use_regime_gate: true
+  use_depeg_gate: true
+  use_self_exciting_gate: false
+  max_holding_hours: 120.0
+
 backtest:
-  cost_bps: 0.75
-  naive_threshold: 0.001
-  position_mode: stateful
-  exit_on_widen: false
-  exit_on_mean_reversion: true
-  min_holding_bars: 5
-  max_holding_bars:
-  widen_floor_size: 0.25
+  track: 2leg_direct # 2leg_direct | 4leg_hedged_rv
+  hedge_asset: ETH
+  hedge_weight: 1.0
+  execution_delay_bars: 1
+  fee_bps_per_leg: 1.0
+  half_spread_bps_per_leg: 0.15
+  impact_coeff: 0.25
+  order_notional_usd: 100000.0
+  usdc_collateral_weight: 0.0
+  include_funding: true
+  naive_entry_bps: 10.0
+  naive_exit_bps: 0.0
+
+walkforward:
+  min_train_months: 3
+  embargo_hours: 24.0
+  min_train_trades: 5
+  grid:
+    entry_cost_multiplier: [1.0, 1.25, 1.5]
+    carry_weight: [0.0, 0.75, 1.5]
+    rebalance_deadband: [0.25, 0.45]
+    markov_enter_prob: [0.75, 0.90]
+
+sensitivity:
+  fee_bps_per_leg_grid: [0.0, 0.5, 1.0, 2.0, 4.0]
+  latency_bars_grid: [0, 1, 2, 5]
+
 outputs:
   tables_dir: reports/tables
   figures_dir: reports/figures
-plots:
-  dpi: 150
