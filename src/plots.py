@@ -331,7 +331,7 @@ def plot_fig2_walkforward_oos_equity(
     )
     ax1.set_ylim(-18.0, max(float(cum_v2_1h.max()) * 1.48, 102.0))
     ax1.set_ylabel("Cumulative Return (bps)")
-    ax1.set_title("A. Cumulative Out-of-Sample Return (Binance USD-M 5m, 1-Bar Delay, Real 8h Funding, 1 bps/leg VIP Fee + Impact)", loc="left", pad=6)
+    ax1.set_title("A. Binance USD-M cumulative return (5 min delay, 8h funding, assumed 1 bp per leg per side plus spread and impact)", loc="left", pad=6)
     ax1.grid(True, alpha=0.7)
     ax1.legend(loc="lower right")
     ax1.xaxis.set_major_locator(mdates.MonthLocator(interval=1))
@@ -407,34 +407,28 @@ def plot_fig3_ablation_and_stress(
     output_path: Path,
     style: PlotStyle = PlotStyle(),
 ) -> Path:
-    """Figure 3: 12-Month Binance Ablation Ladder & 1-Minute Stress Episode Tail-Risk Comparison."""
+    """Figure 3: Compare the two-leg baseline, depeg gate alone and full v2."""
     _apply_style(style)
     ab_path = tables_dir / "study_ablation_metrics.csv"
     if not ab_path.exists():
         raise FileNotFoundError(f"Missing ablation table: {ab_path}")
     ab = pd.read_csv(ab_path)
 
-    b12 = ab[(ab["dataset_id"] == "binance_usdm_2024_2025_5m") & (ab["variant"] != "00_legacy_v1_honest")].copy()
     variant_labels = {
-        "01_naive_2leg": "01 Naive 2-Leg",
-        "02_plus_depeg_gate": "02 + Depeg Gate",
-        "03_plus_kalman_basis": "03 + Kalman Basis",
-        "04_plus_cost_carry_deadband": "04 + Cost/Carry Band",
-        "05_upgraded_v2": "05 + Vol/Markov Gate (v2)",
-        "06_plus_ingarch_hawkes": "06 + INGARCH/Hawkes",
-        "07_hedged_4leg_rv": "07 4-Leg Hedged RV",
+        "01_naive_2leg": "Baseline",
+        "02_plus_depeg_gate": "Baseline +\ndepeg gate",
+        "05_upgraded_v2": "Full v2",
     }
-    order = list(variant_labels.keys())
-    b12["order"] = b12["variant"].map({k: i for i, k in enumerate(order)})
-    b12 = b12.sort_values("order")
+    order = list(variant_labels)
+    b12 = ab[ab["dataset_id"] == "binance_usdm_2024_2025_5m"].set_index("variant").loc[order]
 
     fig = plt.figure(figsize=(14.4, 6.4), dpi=style.dpi)
     outer = gridspec.GridSpec(1, 2, width_ratios=[1.18, 1.0], wspace=0.26, figure=fig)
 
-    # Left Panel: 12-Month Ablation Ladder (Horizontal grouped bars)
+    # Use the same portfolio and ordering for the annual panel and the depeg.
     ax_l = fig.add_subplot(outer[0])
     y = np.arange(len(b12))
-    h = 0.25
+    h = 0.21
     net = b12["cum_return_bps"].to_numpy(dtype=float)
     fund = b12["funding_pnl_bps"].to_numpy(dtype=float)
     mdd = b12["max_drawdown_bps"].to_numpy(dtype=float)
@@ -456,23 +450,13 @@ def plot_fig3_ablation_and_stress(
         ax_l.text(val - 1.6, bar.get_y() + bar.get_height() / 2, f"{val:.1f}", va="center", ha="right", fontsize=7.3, color=PALETTE["crimson"])
 
     ax_l.set_yticks(y)
-    ax_l.set_yticklabels([variant_labels[v] for v in b12["variant"]])
+    ax_l.set_yticklabels(list(variant_labels.values()))
     ax_l.invert_yaxis()
     ax_l.set_xlim(-78.0, 36.0)
     ax_l.set_xlabel("Basis Points (bps)")
-    ax_l.set_title("A. 12-Month Binance USD-M Ablation Ladder (Fixed Config, 5m)", loc="left", pad=26)
+    ax_l.set_title("A. Binance USD-M over 12 months (fixed rules, 5 min)", loc="left", pad=26)
     ax_l.grid(axis="x", alpha=0.7)
     ax_l.legend(loc="lower left", bbox_to_anchor=(0.0, 1.01), ncol=3, fontsize=7.9, frameon=True)
-    ax_l.text(
-        0.01,
-        -0.145,
-        "Note: 00_legacy_v1_honest (−10,000 bps, 14,681 trades) omitted for scale. Carry-aware entry flips funding −47.9 → +19.4 bps;\n"
-        "Layer-3 Hawkes/INGARCH adds only +3.8 bps over Layer-2; 4-leg RV loses −39.3 bps under honest ~15.3 bps round-trip costs.",
-        transform=ax_l.transAxes,
-        fontsize=7.6,
-        color=PALETTE["muted"],
-        va="top",
-    )
     _despine(ax_l)
 
     # Right Side: 2 stacked sub-panels for 1m Stress Episodes (separated by scale so zero 1-pixel slivers!)
@@ -498,9 +482,9 @@ def plot_fig3_ablation_and_stress(
         v2_sr.append(float(sub.loc["05_upgraded_v2", "sharpe_ann"]))
 
     ax_rt.axhline(0.0, color=PALETTE["zero"], lw=0.85)
-    b1 = ax_rt.bar(x_pos - 1.5 * w, nv_ret, w, color=PALETTE["slate"], alpha=0.82, label="Naive Net Ret")
-    b2 = ax_rt.bar(x_pos - 0.5 * w, v2_ret, w, color=PALETTE["navy"], alpha=0.92, label="v2 Net Ret")
-    b3 = ax_rt.bar(x_pos + 0.5 * w, nv_dd, w, color="#FCA5A5", edgecolor=PALETTE["crimson"], lw=0.8, label="Naive MaxDD")
+    b1 = ax_rt.bar(x_pos - 1.5 * w, nv_ret, w, color=PALETTE["slate"], alpha=0.82, label="Baseline return")
+    b2 = ax_rt.bar(x_pos - 0.5 * w, v2_ret, w, color=PALETTE["navy"], alpha=0.92, label="v2 return")
+    b3 = ax_rt.bar(x_pos + 0.5 * w, nv_dd, w, color="#FCA5A5", edgecolor=PALETTE["crimson"], lw=0.8, label="Baseline MaxDD")
     b4 = ax_rt.bar(x_pos + 1.5 * w, v2_dd, w, color=PALETTE["teal"], alpha=0.82, label="v2 MaxDD")
 
     for bars, col in ((b1, PALETTE["muted"]), (b2, PALETTE["navy"]), (b3, PALETTE["crimson"]), (b4, PALETTE["teal"])):
@@ -527,7 +511,7 @@ def plot_fig3_ablation_and_stress(
     ax_rt.set_xticklabels([lbl for _, lbl in stress_bin])
     ax_rt.set_ylim(-68.0, 25.0)
     ax_rt.set_ylabel("Basis Points (bps)")
-    ax_rt.set_title("B. Binance 1m Stress Episodes: Return, MaxDD & Sharpe", loc="left", pad=8)
+    ax_rt.set_title("B. Binance stress episodes (1 min)", loc="left", pad=8)
     ax_rt.grid(axis="y", alpha=0.7)
     ax_rt.legend(loc="lower left", ncol=2, fontsize=7.6)
     _despine(ax_rt)
@@ -535,29 +519,25 @@ def plot_fig3_ablation_and_stress(
     # Right-Bottom: SVB Depeg 2023 Dedicated Scale
     ax_rb = fig.add_subplot(right_gs[1])
     svb = ab[ab["dataset_id"] == "bybit_svb_depeg_2023_1m"].set_index("variant")
-    svb_cats = ["Naive 2-Leg", "Upgraded v2\n(Depeg Gate)", "Legacy v1\n(Honest 2-Leg)"]
-    svb_dd = [
-        float(svb.loc["01_naive_2leg", "max_drawdown_bps"]),
-        float(svb.loc["05_upgraded_v2", "max_drawdown_bps"]),
-        float(svb.loc["00_legacy_v1_honest", "max_drawdown_bps"]),
-    ]
-    svb_colors = [PALETTE["slate"], PALETTE["navy"], PALETTE["crimson"]]
+    svb_cats = list(variant_labels.values())
+    svb_dd = svb.loc[order, "max_drawdown_bps"].to_numpy(dtype=float)
+    svb_colors = [PALETTE["slate"], PALETTE["teal"], PALETTE["navy"]]
     y_svb = np.arange(len(svb_cats))
     bars_svb = ax_rb.barh(y_svb, svb_dd, height=0.52, color=svb_colors, alpha=0.88)
     ax_rb.axvline(0.0, color=PALETTE["zero"], lw=0.85)
     for bar, val in zip(bars_svb, svb_dd):
-        ax_rb.text(val - 85.0, bar.get_y() + bar.get_height() / 2, f"{val:,.1f} bps", va="center", ha="right", fontsize=8.0, fontweight="bold", color=PALETTE["ink"])
+        ax_rb.text(val - 25.0, bar.get_y() + bar.get_height() / 2, f"{val:,.1f} bps", va="center", ha="right", fontsize=8.0, fontweight="bold", color=PALETTE["ink"])
     ax_rb.set_yticks(y_svb)
     ax_rb.set_yticklabels(svb_cats)
     ax_rb.invert_yaxis()
-    ax_rb.set_xlim(-5600.0, 150.0)
+    ax_rb.set_xlim(-1850.0, 40.0)
     ax_rb.set_xlabel("Max Drawdown (bps)")
-    ax_rb.set_title("C. SVB USDC Depeg (Bybit Spot 1m, 6d): 97.6% MaxDD Cut vs Naive", loc="left", pad=6)
+    ax_rb.set_title("C. USDC depeg in March 2023 (Bybit spot, 1 min)", loc="left", pad=6)
     ax_rb.grid(axis="x", alpha=0.7)
     _despine(ax_rb)
 
     fig.suptitle(
-        "Component Ablation Ladder (12m Binance) & Out-of-Episode 1m Stress Protection",
+        "Two-leg BTC spread across the full year and three stress episodes",
         fontsize=12.6,
         fontweight="bold",
         color=PALETTE["ink"],
@@ -590,23 +570,18 @@ def plot_fig4_fee_latency_capacity(
 
     ax1.axhspan(0.0, 260.0, color=PALETTE["teal"], alpha=0.04, zorder=0)
     ax1.axhline(0.0, color=PALETTE["zero"], lw=0.9)
-    ax1.plot(nv_fee["fee_bps_per_leg"], nv_fee["cum_return_bps"], color=PALETTE["slate"], lw=1.7, ls="--", marker="s", ms=6, label="Naive 2-Leg (41 trades constant)")
-    ax1.plot(v2_fee["fee_bps_per_leg"], v2_fee["cum_return_bps"], color=PALETTE["navy"], lw=2.1, marker="o", ms=6.5, label="Upgraded v2 (cost-aware deadband)")
+    ax1.plot(nv_fee["fee_bps_per_leg"], nv_fee["cum_return_bps"], color=PALETTE["slate"], lw=1.7, ls="--", marker="s", ms=6, label="Baseline (41 trades)")
+    ax1.plot(v2_fee["fee_bps_per_leg"], v2_fee["cum_return_bps"], color=PALETTE["navy"], lw=2.1, marker="o", ms=6.5, label="v2 (cost-aware entry)")
 
-    # Annotate upgraded_v2 points with trade counts (placed in clear whitespace)
-    offsets = {0.0: (3, 10), 0.5: (0, -20), 1.0: (6, 20), 2.0: (0, 14), 4.0: (-4, 16)}
+    # Label the trades selected at each assumed fee.
+    offsets = {0.0: (-6, -7), 0.5: (0, -30), 1.0: (10, 28), 2.0: (6, 14), 4.0: (-4, 16)}
     for _, row in v2_fee.iterrows():
         fee = float(row["fee_bps_per_leg"])
         ret = float(row["cum_return_bps"])
         ntr = int(row["n_trades"])
         dx, dy = offsets.get(fee, (0, 10))
-        ha = "right" if fee == 4.0 else "center" if fee in (0.5, 2.0) else "left"
-        if fee == 0.0:
-            lbl = f"{ret:+.1f}\n({ntr}t)"
-        elif fee in (2.0, 4.0):
-            lbl = f"{ret:+.1f} bps\n({ntr} trades)"
-        else:
-            lbl = f"{ret:+.1f} ({ntr}t)"
+        ha = "right" if fee in (0.0, 4.0) else "center"
+        lbl = f"{ret:+.1f} bps\n({ntr} trades)"
         ax1.annotate(
             lbl,
             xy=(fee, ret),
@@ -619,15 +594,15 @@ def plot_fig4_fee_latency_capacity(
             bbox={"boxstyle": "round,pad=0.14", "facecolor": "white", "edgecolor": "none", "alpha": 0.78},
         )
 
-    # Annotate naive bleed at 2.0 and 4.0 bps/leg
+    # Highlight the baseline at higher fees.
     for fee_mark in (2.0, 4.0):
         sub = nv_fee[nv_fee["fee_bps_per_leg"] == fee_mark]
         if not sub.empty:
             val = float(sub.iloc[0]["cum_return_bps"])
             ax1.annotate(
-                f"Naive: {val:+.1f} bps",
+                f"Baseline {val:+.1f} bps",
                 xy=(fee_mark, val),
-                xytext=(-10 if fee_mark == 4.0 else 8, -2 if fee_mark == 4.0 else -16),
+                xytext=(-10, -2) if fee_mark == 4.0 else (10, 4),
                 textcoords="offset points",
                 fontsize=7.8,
                 color=PALETTE["crimson"],
@@ -636,31 +611,22 @@ def plot_fig4_fee_latency_capacity(
             )
 
     ax1.set_xticks([0.0, 0.5, 1.0, 2.0, 4.0])
-    ax1.set_xlim(-0.2, 4.3)
-    ax1.set_ylim(-515.0, 240.0)
-    ax1.set_xlabel("Exchange Fee Tier (bps per leg, per side; + spread & √impact)")
+    ax1.set_xlim(-1.0, 4.3)
+    ax1.set_ylim(-515.0, 245.0)
+    ax1.set_xlabel("Assumed fee (bps per leg per side)")
     ax1.set_ylabel("12-Month Cumulative Return (bps)")
-    ax1.set_title("A. Fee Capacity Frontier (1-Bar / 5-Min Delay)", loc="left", pad=8)
+    ax1.set_title("A. Fee sensitivity at a five-minute delay", loc="left", pad=8)
     ax1.grid(True, alpha=0.7)
     ax1.legend(loc="lower left")
-    ax1.text(
-        0.02,
-        0.24,
-        "At retail taker fees (4 bps/leg ≈ 18.5 bps RT),\nv2 halts trading (0 trades, 0.0 bps) while\nnaive bleeds −461.0 bps (SR −2.14, p<1e-4).\nLegacy v1 loses −9,907 to −10,000 bps across all tiers.",
-        transform=ax1.transAxes,
-        fontsize=7.7,
-        color=PALETTE["ink"],
-        bbox={"boxstyle": "round,pad=0.32", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"},
-    )
     _despine(ax1)
 
     # Right: Latency Decay curves
     ax2.axhline(0.0, color=PALETTE["zero"], lw=0.9)
     specs = [
-        ("upgraded_v2", 0.0, PALETTE["teal"], "-", "o", "Upgraded v2 — 0.0 bps/leg (Maker)"),
-        ("upgraded_v2", 1.0, PALETTE["navy"], "-", "s", "Upgraded v2 — 1.0 bps/leg (VIP Hybrid)"),
-        ("upgraded_v2", 2.0, PALETTE["amber"], "-", "^", "Upgraded v2 — 2.0 bps/leg (VIP Taker)"),
-        ("naive_2leg", 1.0, PALETTE["slate"], "--", "D", "Naive 2-Leg — 1.0 bps/leg (Ref)"),
+        ("upgraded_v2", 0.0, PALETTE["teal"], "-", "o", "v2 — 0 bps"),
+        ("upgraded_v2", 1.0, PALETTE["navy"], "-", "s", "v2 — 1 bp"),
+        ("upgraded_v2", 2.0, PALETTE["amber"], "-", "^", "v2 — 2 bps"),
+        ("naive_2leg", 1.0, PALETTE["slate"], "--", "D", "Baseline — 1 bp"),
     ]
     for strat, fee_val, color, ls, mk, label in specs:
         sub = fl[(fl["strategy"] == strat) & (fl["fee_bps_per_leg"] == fee_val)].sort_values("delay_minutes")
@@ -670,36 +636,29 @@ def plot_fig4_fee_latency_capacity(
         # Label endpoints cleanly without overlaps
         r0 = sub.iloc[0]
         r1 = sub.iloc[-1]
-        start_offsets = {
-            ("upgraded_v2", 0.0): (7, 5, "left"),
-            ("naive_2leg", 1.0): (7, 4, "left"),
-            ("upgraded_v2", 1.0): (7, 6, "left"),
-            ("upgraded_v2", 2.0): (7, -13, "left"),
-        }
         end_offsets = {
             ("upgraded_v2", 0.0): (6, 4, "left"),
             ("upgraded_v2", 2.0): (6, -10, "left"),
             ("upgraded_v2", 1.0): (6, 4, "left"),
             ("naive_2leg", 1.0): (6, -10, "left"),
         }
-        dx0, dy0, ha0 = start_offsets.get((strat, fee_val), (6, 6, "left"))
         dx1, dy1, ha1 = end_offsets.get((strat, fee_val), (6, 0, "left"))
-        ax2.annotate(f"{r0['cum_return_bps']:+.1f}", xy=(r0["delay_minutes"], r0["cum_return_bps"]), xytext=(dx0, dy0), textcoords="offset points", fontsize=7.6, color=color, fontweight="bold", ha=ha0)
+        ax2.annotate(f"{r0['cum_return_bps']:+.1f}", xy=(r0["delay_minutes"], r0["cum_return_bps"]), xytext=(-6, 0), textcoords="offset points", fontsize=7.6, color=color, fontweight="bold", ha="right", va="center")
         ax2.annotate(f"{r1['cum_return_bps']:+.1f}", xy=(r1["delay_minutes"], r1["cum_return_bps"]), xytext=(dx1, dy1), textcoords="offset points", fontsize=7.6, color=color, fontweight="bold", ha=ha1)
 
     ax2.set_xticks([0, 5, 10, 25])
     ax2.set_xticklabels(["0m\n(0 bars)", "5m\n(1 bar)", "10m\n(2 bars)", "25m\n(5 bars)"])
-    ax2.set_xlim(-1.5, 29.8)
+    ax2.set_xlim(-5.0, 29.8)
     ax2.set_ylim(-75.0, 275.0)
     ax2.set_xlabel("Execution Delay")
     ax2.set_ylabel("12-Month Cumulative Return (bps)")
-    ax2.set_title("B. Execution Latency Decay by Fee Tier", loc="left", pad=8)
+    ax2.set_title("B. Execution delay by assumed fee per leg per side", loc="left", pad=8)
     ax2.grid(True, alpha=0.7)
     ax2.legend(loc="upper right", fontsize=8.0)
     _despine(ax2)
 
     fig.suptitle(
-        "Execution Economics: Fee Capacity Frontier & Latency Decay (12m Binance USD-M 5m)",
+        "Binance USD-M over 12 months including spread and market impact",
         fontsize=12.5,
         fontweight="bold",
         color=PALETTE["ink"],

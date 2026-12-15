@@ -1,29 +1,15 @@
 # Crypto Cross-Quote Premium Decomposition & Regime Gating
 
-Empirical microstructure and statistical arbitrage study of cross-quote perpetual and spot basis dynamics (`BTCUSDC` vs. `BTCUSDT`) across 12 continuous months of Binance USD-M perpetual futures (`2024-03` to `2025-02`, 5-minute bars, 105,120 observations) and three 1-minute high-stress episodes (March 2023 SVB USDC depeg on Bybit Spot, March 2024 Binance volatility shock, and August 2024 Yen carry unwind).
-
----
+When BTC trades at a premium in USDC, is BTC temporarily expensive on one book, or has USDC lost value? The distinction matters for a trader short `BTCUSDC` and long `BTCUSDT`. A sell-off in USDC can widen the spread just as a mean-reversion rule adds exposure.
 
 ## Executive Summary
 
-Trading the cross-quote spread `BTCUSDC` vs. `BTCUSDT` mixes two fundamentally distinct risks: mean-reverting idiosyncratic liquidity dislocations and persistent quote-currency (stablecoin FX) depeg risk. Naive mean reversion harvests calm-regime basis noise until a stablecoin depeg (e.g., Silicon Valley Bank, March 2023: `+1,472 bps`) triggers a catastrophic drawdown (`-1,381.7 bps`), while uncalibrated high-frequency gating bleeds out to transaction costs (`-9,999.9 bps` over 12 months under realistic tradeable accounting).
+The study compares a fixed-threshold trade, the same trade with a depeg circuit breaker, and a strategy that also accounts for funding, execution costs and volatility (`upgraded_v2`). The default simulation delays execution by one bar and assumes **1 bp per leg per side**, plus half-spread and impact.
 
-This repository implements a strictly causal, leak-free research pipeline with exact USD-numeraire mark-to-market accounting, real 8-hour perpetual funding cashflows, realistic fee + spread + square-root impact modeling, and purged/embargoed expanding-window walk-forward validation.
-
-**Key Empirical Findings** (1-bar execution delay, real 8h funding, `1.0 bps/leg` VIP fee + spread + $\sqrt{\text{impact}}$):
-
-- **Tail-Risk & Depeg Protection (Statistically Significant)**:
-  - During the March 2023 SVB USDC depeg (`bybit_svb_depeg_2023_1m`), Layer-1 causal circuit-breaker gating cuts tradeable 2-leg MaxDD by **97.6%** (`-1,381.7 bps` $\to$ `-32.7 bps`; stationary block-bootstrap $\Delta\text{MaxDD} = +1,349.0\text{ bps}\ [+401.2, +1,981.4]$, $\Delta\text{ES}_{95} = +18.56\text{ bps}\ [+14.63, +23.46]$), with **0 false depeg triggers** across the entire 12-month Binance panel.
-  - Across Binance 1-minute stress episodes (zero per-episode recalibration), `upgraded_v2` cuts MaxDD by **52.2%** in March 2024 Vol (`-27.3` $\to$ `-13.1 bps`, flipping return `-2.97` $\to$ `+3.94 bps`) and **56.8%** in the August 2024 Yen Unwind (`-54.0` $\to$ `-23.3 bps`, return `-35.45` $\to$ `-4.69 bps`).
-- **9-Month Purged & Embargoed Walk-Forward OOS (`binance_usdm_2024_2025_5m`, 78,624 5m bars)**:
-  - `upgraded_v2` earns **`+63.10 bps`** (MaxDD `-40.78 bps`, Annualized Sharpe **`+0.607 ± 0.581`**, Lo Newey-West $p = 0.296$, PSR `0.852`) vs. `naive_2leg` **`+34.20 bps`** (MaxDD `-46.13 bps`, Ann. Sharpe `+0.243 ± 0.579`, $p = 0.674$), with statistically significant OOS tail-risk reduction ($\Delta\text{ES}_{95} = +0.474\text{ bps}\ [+0.383, +0.574]$).
-  - **Honest Statistical Disclosure**: After multiple-testing deflation across the $M = 36$ train-only grid (`DSR = 0.289`, bootstrap $P(\Delta\text{SR} > 0) = 85.6\%$), 9 months of OOS data is **not sufficient to claim standalone alpha at 95% confidence**. The defensible, statistically verified contribution is **risk-controlled tail/depeg protection, positive funding carry capture (`-47.9` $\to$ `+19.4 bps`), and cost-regime self-protection**.
-- **Fee & Latency Economics**:
-  - At maker/VIP fees (`0.0 bps/leg` + spread + impact), `upgraded_v2` earns `+242.7 bps` (`0m` delay, Ann. Sharpe `+1.16`, $p = 0.021$), decaying to `+88.5 bps` (`5m`), `+54.3 bps` (`10m`), and `+9.9 bps` (`25m`).
-  - At VIP taker (`2.0 bps/leg`), `upgraded_v2` remains positive (`+12.5 bps`, MaxDD `-29.0 bps`) at 5m delay while `naive_2leg` loses `-142.6 bps`. At retail taker (`4.0 bps/leg`, $\approx 18.5\text{ bps}$ round-trip), `upgraded_v2` **automatically halts (`0` trades, `0.0 bps`)** while `naive_2leg` bleeds `-461.0 bps` (Ann. Sharpe `-2.14`, $p = 3.5 \times 10^{-5}$).
-- **Honest Negative Findings**:
-  - **Track B 4-Leg FX-Hedged RV** (`BTC` pair minus `ETH` hedge) loses **`-39.34 bps`** over 12 months (`4` trades, $\approx 15.3\text{ bps}$ round-trip across 4 legs): once hedge execution is honestly costed, cross-asset FX hedging is uneconomic at VIP fees.
-  - **Layer-3 Self-Excitation (Bar-Unit Hawkes & INGARCH)** converges cleanly (`99.7%` and `98.9%` fit success on 12m 5m) with strictly stationary branching ratios $n_t < 1$, but adds only marginal lift (`+3.8 bps` on 12m, `0.0 bps` on SVB) over simpler Layer-1/2 econometric gating.
+- **Depeg risk.** During the March 2023 USDC depeg on Bybit spot, maximum drawdown was 1,381.7 bps for the baseline, 76.0 bps with the circuit breaker alone and 32.7 bps for v2. Even v2 lost 32.7 bps. This is one six-day episode.
+- **Fixed rules over 12 months.** On Binance USD-M perpetuals (March 2024 through February 2025, 105,120 five-minute bars), v2 reduced maximum drawdown from 53.47 to 46.77 bps but earned less than the baseline (+12.28 vs. +20.49 bps). The depeg gate never triggered on this panel.
+- **Walk-forward results.** With parameters selected on past data each month, v2 returned +63.10 bps over nine test months versus +34.20 bps for the baseline. The 95% bootstrap interval for the difference spans zero (−68.19 to +126.06 bps). The evidence for smaller tail losses is stronger than the evidence for higher returns.
+- **Fee assumptions.** The model takes fees as an input. It does not establish that a standalone account could obtain those rates. At 4 bps per leg per side, v2 took no trades. The [fee and delay scenarios](#35-fee-and-delay-scenarios) show how the set of trades changes.
 
 ---
 
@@ -44,22 +30,39 @@ A common pitfall in cross-quote spread backtesting is evaluating PnL directly on
 
 $$r_t^{\text{pair, USD}} = -r_t^{\text{USDC}} \cdot \frac{E_t}{E_{t-1}} + r_t^{\text{USDT}}$$
 
-- **Net return & funding carry**: On 8-hour perpetual settlement bars (`00:00`, `08:00`, `16:00` UTC), positive funding pays shorts from longs, so Short `BTCUSDC` / Long `BTCUSDT` ($q > 0$) earns $\Delta F_t = F_t^{\text{USDC}} - F_t^{\text{USDT}}$. With execution delay $\delta \ge 0$ bars (primary strict benchmark $\delta = 1$ bar) and unit-consistent one-way transaction costs:
+### Funding and execution costs
 
-$$r_t^{\text{net}} = q_{t-1-\delta}\,r_t^{\text{pair, USD}} + q_{t-1-\delta}\,\Delta F_t - |\Delta q_{t-\delta}|\cdot c_{\text{1-way}}(t)$$
+Let $q_t$ be the target position and $\delta$ the execution delay in bars. The position held over bar $t$ earns the pair return and the funding differential. The newly executed position change incurs costs. With the default zero collateral weight, [the backtest](src/backtest.py) computes the net return in decimal units as
 
-where $c_{\text{1-way}}(t) = 2\cdot(\text{fee}_{\text{leg}} + \text{half\_spread}_{\text{leg}}) + k_{\text{imp}}\,\hat{\sigma}_t\sqrt{Q / \text{ADV}_t}$ (`src/execution_model.py`, scaled by causal sanitized Binance $\pm 1\%$ depth liquidity telemetry when available). **Track B (4-Leg FX-Hedged RV)** explicitly executes and pays costs/funding on all four legs (`BTCUSDC`, `BTCUSDT`, `ETHUSDC`, `ETHUSDT`).
+```math
+r_t^{\mathrm{net}} = q_{t-1-\delta} \left(r_t^{\mathrm{pair,USD}} + \Delta F_t\right)
+- 10^{-4} \left|\Delta q_{t-\delta}\right| c_{\text{1-way}}(t).
+```
+
+For a short USDC leg and a long USDT leg, $\Delta F_t$ equals the USDC funding rate minus the USDT funding rate at settlement and zero between settlements. The spot study has no perpetual funding.
+
+The [execution model](src/execution_model.py) sums the two leg costs in basis points. With the study's zero rebalancing surcharge, the one-way cost for one unit of pair turnover is
+
+```math
+c_{\text{1-way}}(t) =
+\sum_{i \in \{\mathrm{USDC},\,\mathrm{USDT}\}}
+\left[f_i + L_{i,t}\left(h_i + k\,\sigma_{i,t}\sqrt{\frac{Q}{V_{i,t}}}\right)\right].
+```
+
+For each leg $i$, $f_i$ is the exchange fee, $h_i$ the half-spread and $\sigma_{i,t}$ the lagged bar volatility, all in bps. $Q$ is the assumed order size per leg and $V_{i,t}$ is the lagged rolling median dollar volume **per bar**, subject to a floor. The depth multiplier $L_{i,t}$ scales only spread and impact. It defaults to one without depth data, as on the 12-month panel.
+
+The [study configuration](configs/config.yaml) uses a USD 100,000 clip per leg, a 0.15 bp half-spread and $k = 0.25$. At 1 bp per leg per side, a full round trip costs **4 bps in fees alone**. Spread and impact apply on each execution. The four-leg hedge also pays for both ETH legs.
 
 ---
 
 ## 2. Methodology & Architecture
 
 1. **Causal Adaptive State-Space Decomposition (`src/decomposition.py`)**:
-   - Adaptive Kalman filter separates common stablecoin FX $f_{\text{FX}}(t)$ from BTC idiosyncratic basis $\hat{u}_{\text{BTC}}(t)$ with innovation-variance inflation on $>3\sigma$ shocks so genuine depegs are tracked with zero lag.
+   - Adaptive Kalman filter separates common stablecoin FX $f_{\text{FX}}(t)$ from BTC idiosyncratic basis $\hat{u}_{\text{BTC}}(t)$ with innovation-variance inflation on $>3\sigma$ shocks to respond more quickly to large moves.
 2. **Three-Layer Causal Regime Gate (`src/regimes.py`)**:
-   - **Layer 1 (Depeg Circuit Breaker)**: Zero-lag override to `Risk-Off` (flat) if $|\hat{f}_{\text{FX}}| \ge 50\text{ bps}$ for $\ge 10\text{ min}$ or $|\hat{f}_{\text{FX}}| \ge 100\text{ bps}$ immediately, with `60 min` recovery cooldown below `25 bps`.
+   - **Layer 1 (Depeg Circuit Breaker)** uses the larger absolute deviation of the cross-asset FX proxy and the spot rate when available. It targets a flat position at 50 bps for 10 minutes or 100 bps on a single bar. Recovery requires 60 minutes at or below 25 bps. The execution delay still applies.
    - **Layer 2 (Volatility-CUSUM + 2-State Markov Filter)**: Causal EWMA vol-ratio (`0.5h / 12h`), two-sided variance/mean CUSUM, and causal 2-state Hamilton Markov filter (`P(stress) >= 0.80` enter / `<= 0.35` exit) scaling risk down (`0.5x` max size, `1.75x` entry hurdle) during non-depeg stress.
-   - **Layer 3 (Stationary Self-Excitation Diagnostics)**: Properly scaled bar-unit exponential Hawkes MLE (analytic gradient, stationarity $n_t = \alpha/\beta \in [0, 1-\epsilon)$) and discrete `INGARCH(1,1)` count model on $|z_{\text{innov}}| > 2.0$ arrivals, evaluated transparently in ablation.
+   - **Layer 3 (Self-Excitation Diagnostics)** tests a stationary Hawkes model with branching ratio $n_t = \alpha / \beta < 1$ and an `INGARCH(1,1)` count model on shocks above two innovation standard deviations in absolute value. This optional gate is disabled in v2.
 3. **Carry- & Cost-Aware Hysteresis Control (`src/strategy.py`)**:
    - Estimates causal OU reversion horizon $\hat{\kappa}_t$ (without flipping negative bid-ask bounce $\hat{\rho} < 0$), combines expected basis reversion with expected 8h funding carry $\Delta F_t$, and enforces a **transaction-cost-aware no-trade hysteresis deadband** separating `{Enter, Hold, Flat, Risk-Off}` to eliminate sawtooth rebalancing chatter.
 4. **Statistical Rigor (`src/stats.py`, `src/evaluation.py`)**:
@@ -71,6 +74,8 @@ where $c_{\text{1-way}}(t) = 2\cdot(\text{fee}_{\text{leg}} + \text{half\_spread
 ## 3. Empirical Results
 
 ### 3.1 SVB Stablecoin Depeg (Bybit Spot 1m, Mar 2023)
+
+The [one-minute episode](reports/tables/bybit_svb_depeg_2023_1m/ablation_metrics.csv) isolates the effect of the circuit breaker. Adding it to the baseline reduced maximum drawdown from 1,381.69 to 76.03 bps. The **97.6%** reduction to 32.72 bps compares the baseline with **all of v2**. The spot replay uses the same cost assumptions as the perpetual study and sets borrowing costs to zero.
 
 ![SVB Depeg Decomposition and Drawdown Control](reports/figures/fig1_svb_depeg_decomposition.png)
 
@@ -92,43 +97,71 @@ Expanding window (`min_train_months = 3`, `24h` embargo, 9 monthly test folds `2
 
 ![Walk-Forward OOS Performance](reports/figures/fig2_walkforward_oos_equity.png)
 
-### 3.3 Before-vs-After Benchmark & Stress Episodes (Fixed Config, Zero Recalibration)
+### 3.3 Stress episodes with fixed parameters
 
-Re-evaluating the legacy v1 signal logic (`m_t = p`, `entry_k = 0.5`, `Widen = 0.25` sawtooth) under honest 2-leg tradeable accounting with 1-bar delay exposes why the original v1 backtest was illusory:
+All three windows use one-minute bars and a one-bar execution delay. Returns and maximum drawdowns are in bps. Each pair of columns compares the same strategies with no episode-specific recalibration.
 
-| Dataset | `00_legacy_v1_honest` | `01_naive_2leg` | `05_upgraded_v2` | Key Risk / Economic Delta |
-|---|---|---|---|---|
-| `binance_usdm_2024_2025_5m` (12m, 5m) | `-9,999.9 bps` (`14,681` trades) | `+20.49 bps`, SR `+0.11`, DD `-53.5`, fund `-47.9` | `+12.28 bps`, SR `+0.08`, **DD `-46.8`**, **fund `+19.4`** | `+67.3 bps` funding swing; $\Delta\text{ES}_{95} = +0.141\ [+0.074, +0.210]$; `0` false depegs |
-| `bybit_svb_depeg_2023_1m` (6d, 1m) | `-4,379.9 bps` (`581` trades) | `-88.33 bps`, **DD `-1,381.7`**, ES95 `-18.56` | **`-32.72 bps`**, **DD `-32.7`**, ES95 `-0.01` (`1` trade) | **97.6% MaxDD cut** ($\Delta\text{DD} +1,349\ [+401, +1,981]$; $\Delta\text{ES}_{95} +18.56$) |
-| `binance_march_vol_2024_1m` (6d, 1m) | `-7,022.0 bps` (`1,344` trades) | `-2.97 bps`, SR `-0.38`, DD `-27.3` (`6` trades) | **`+3.94 bps`**, **SR `+0.63`**, **DD `-13.1`** (`3` trades) | Positive net PnL; **52.2% MaxDD cut**; $\Delta\text{ES}_{95} +0.218\ [+0.063, +0.386]$ |
-| `binance_yen_unwind_2024_1m` (7d, 1m) | `-6,833.3 bps` (`1,149` trades) | `-35.45 bps`, SR `-3.97`, DD `-54.0` (`6` trades) | **`-4.69 bps`**, **SR `-0.58`**, **DD `-23.3`** (`4` trades) | **56.8% MaxDD cut**; $\Delta\text{SR} +3.39$ ($P > 0 = 87.7\%$) |
+| Episode | Baseline return | v2 return | Baseline MaxDD | v2 MaxDD |
+|---|---:|---:|---:|---:|
+| Bybit spot, USDC depeg (March 2023) | −88.33 | −32.72 | −1,381.69 | −32.72 |
+| Binance, volatility shock (March 2024) | −2.97 | +3.94 | −27.31 | −13.06 |
+| Binance, yen carry unwind (August 2024) | −35.45 | −4.69 | −54.03 | −23.32 |
 
-### 3.4 Component Ablation Ladder (12-Month Binance USD-M 5m, 1-Bar Delay)
+The [paired bootstrap results](reports/tables/study_bootstrap_deltas.csv) put the improvement in maximum drawdown during the depeg at 1,349.0 bps (95% interval +401.2 to +1,981.4 bps). Resampling one episode cannot establish how the gate will perform in the next depeg.
 
-| Variant | Cum Ret (bps) | Gross (bps) | Funding (bps) | Costs (bps) | MaxDD (bps) | Ann. Sharpe | Trades | Turnover |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| `00_legacy_v1_honest` | `-9,999.95` | `+1,826.4` | `+93.1` | `123,089.2` | `-9,999.95` | `-207.78` | `14,681` | `37,224.0` |
-| `01_naive_2leg` | `+20.49` | `+362.5` | `-47.9` | `292.1` | `-53.47` | `+0.112` | `41` | `82.0` |
-| `02_plus_depeg_gate` | `+20.49` | `+362.5` | `-47.9` | `292.1` | `-53.47` | `+0.112` | `41` | `82.0` |
-| `03_plus_kalman_basis` | `+15.79` | `+327.9` | `-47.2` | `262.8` | `-53.18` | `+0.088` | `37` | `74.0` |
-| `04_plus_cost_carry_deadband` | `-11.77` | `+352.8` | `+9.1` | `371.9` | `-62.72` | `-0.054` | `59` | `111.7` |
-| `05_upgraded_v2` (+ Vol/Markov) | `+12.28` | `+315.6` | **`+19.4`** | `321.1` | **`-46.77`** | `+0.077` | `52` | `97.7` |
-| `06_plus_ingarch_hawkes` | `+16.09` | `+320.0` | `+18.8` | `321.0` | `-46.77` | `+0.098` | `52` | `97.7` |
-| `07_hedged_4leg_rv` (Track B) | `-39.34` | `+14.1` | `+7.8` | `61.1` | `-48.63` | `-0.751` | `4` | `8.0` |
+### 3.4 Which controls matter?
 
-![Ablation Ladder and Stress Episodes](reports/figures/fig3_ablation_and_stress.png)
+This comparison uses the full 12-month Binance panel with fixed parameters, a five-minute delay and a 1 bp fee per leg per side. These results cover a different window and selection procedure from the nine-month walk-forward test.
 
-### 3.5 Fee & Latency Capacity Surface (12-Month Binance USD-M 5m)
-
-| Fee Tier (bps/leg/side) | `v2` 0m Delay | `v2` 5m (1-bar) | `v2` 10m (2-bar) | `v2` 25m (5-bar) | `naive` 5m (1-bar) | `v2` Trades (5m) |
+| Two-leg strategy | Net return (bps) | Funding (bps) | Costs (bps) | MaxDD (bps) | Trades | Turnover |
 |---|---:|---:|---:|---:|---:|---:|
-| `0.0` (Maker + spread + $\sqrt{\text{impact}}$) | **`+242.7 bps`** (SR `+1.16`, $p=0.021$) | `+88.5 bps` | `+54.3 bps` | `+9.9 bps` | `+186.3 bps` | `172` |
-| `0.5` | `+66.8 bps` | `-32.9 bps` | `-67.7 bps` | `-103.8 bps` | `+103.0 bps` | `92` |
-| `1.0` (VIP Hybrid) | `+76.2 bps` | `+12.3 bps` | `-17.1 bps` | `-40.8 bps` | `+20.5 bps` | `52` |
-| `2.0` (VIP Taker) | `+43.5 bps` | **`+12.5 bps`** (DD `-29.0`) | `+9.9 bps` | `+1.0 bps` | **`-142.6 bps`** | `15` |
-| `4.0` (Retail Taker, ~18.5 bps RT) | `0.0 bps` | **`0.0 bps`** (self-protected) | `0.0 bps` | `0.0 bps` | **`-461.0 bps`** (SR `-2.14`) | **`0`** |
+| Baseline (`01`) | +20.49 | −47.9 | 292.1 | −53.47 | 41 | 82.0 |
+| Baseline + depeg gate (`02`) | +20.49 | −47.9 | 292.1 | −53.47 | 41 | 82.0 |
+| **Full two-leg strategy (`05_upgraded_v2`)** | **+12.28** | **+19.4** | **321.1** | **−46.77** | **52** | **97.7** |
 
-![Fee Capacity Frontier and Latency Decay](reports/figures/fig4_fee_latency_capacity.png)
+The gate alone made no difference on the 12-month panel. The full strategy improved funding by 67.3 bps, but higher costs and lower gross trading P&L more than offset that gain. Net return compounds bar returns. Funding and costs are sums.
+
+![Two-leg strategy comparison and stress episodes](reports/figures/fig3_ablation_and_stress.png)
+
+**Other variants.** Adding INGARCH/Hawkes to v2 (`06`) raised net return to +16.09 bps with the same maximum drawdown to two decimals. The four-leg BTC–ETH hedge (`07`) changes the portfolio and lost 39.34 bps in four trades. The [full eight-variant table](reports/tables/binance_usdm_2024_2025_5m/ablation_metrics.csv) retains the legacy strategy, Kalman filter and cost/carry ablations, including losses.
+
+### 3.5 Fee and delay scenarios
+
+Each row sets the same fee on both legs, per side. These are **assumed rates**. The simulation neither assigns a VIP tier nor models maker queue priority or fill probability. The zero-fee row still charges spread and market impact, and zero delay assumes execution at the signal close.
+
+| Fee (bps) | v2, 0 min | v2, 5 min | v2, 10 min | v2, 25 min | Baseline, 5 min | v2 trades, 5 min |
+|---:|---:|---:|---:|---:|---:|---:|
+| 0.0 | +242.7 | +88.5 | +54.3 | +9.9 | +186.3 | 172 |
+| 0.5 | +66.8 | −32.9 | −67.7 | −103.8 | +103.0 | 92 |
+| **1.0** | +76.2 | **+12.3** | −17.1 | −40.8 | **+20.5** | **52** |
+| 2.0 | +43.5 | +12.5 | +9.9 | +1.0 | −142.6 | 15 |
+| 4.0 | 0.0 | 0.0 | 0.0 | 0.0 | −461.0 | 0 |
+
+Returns are in cumulative bps over 12 months. With a five-minute delay, the baseline makes 41 trades at every fee. The [fee sweep](reports/tables/fee_latency_sensitivity.csv) recalculates v2's entry threshold at each rate, so the trades change and returns need not decrease monotonically. At 4 bps, the zero return comes from staying flat.
+
+**Could this book earn the assumed fee?** At 1 bp, v2 records 97.73 units of turnover. Treating one unit as USD 100,000 per leg implies USD 19.55 million of gross two-leg volume for the year. Across complete rolling 30-day windows, median volume was **USD 1.56 million** and peak volume was **USD 3.40 million**. These estimates count both legs and assume fills at the model size. They do not establish eligibility for a particular fee schedule.
+
+Other strategies on the same account could affect pricing. Even with lower fees, a desk would still have to weigh the return against other uses of its capital.
+
+<details>
+<summary>Reproduce the 30-day volume estimate</summary>
+
+After fetching the Binance panel, run this from the repository root. The calculation uses absolute changes in executed position, including partial resizes, at five-minute intervals.
+
+```python
+from src.pipeline import load_config, run_single_dataset
+
+cfg = load_config("configs/config.yaml")
+run = run_single_dataset("data/processed/binance_usdm_2024_2025_5m", cfg)
+turnover = run["logs"]["05_upgraded_v2"]["turnover"]
+volume = 2 * cfg["backtest"]["order_notional_usd"] * turnover
+rolling = volume.rolling("30D", min_periods=30 * 24 * 12).sum()
+print(volume.sum(), rolling.median(), rolling.max())
+```
+
+</details>
+
+![Fee and execution delay sensitivity](reports/figures/fig4_fee_latency_capacity.png)
 
 ### 3.6 Regime & Self-Excitation Diagnostics (August 2024 Yen Unwind, 1m)
 
@@ -158,11 +191,11 @@ python3 -m src.pipeline --dataset data/fixtures/bybit_svb_depeg_2023_5m.parquet 
 
 ### Full 12-Month Real Market Reproduction (Public Archives)
 
-Downloads public historical trade klines, 8-hour funding rates, spot `USDCUSDT` klines, and $\pm 1\%$ depth telemetry from `data.binance.vision` and Bybit v5 API, runs the full study (12m Binance 5m + three 1m stress episodes + 9-month purged walk-forward + fee/latency grid), and regenerates all tables and figures:
+Downloads public historical trade klines, 8-hour funding rates, spot `USDCUSDT` klines, and $\pm 1\%$ depth telemetry from `data.binance.vision` and Bybit v5 API, runs the full study (12m Binance 5m + three 1m stress episodes + 9-month purged walk-forward + fee/latency grid), and regenerates all tables and figures. The published intervals use 1,000 bootstrap replications. The CLI defaults to 500.
 
 ```bash
 python3 -m src.fetch_study_data
-python3 -m src.pipeline --study --config configs/config.yaml --output-dir reports/tables
+python3 -m src.pipeline --study --config configs/config.yaml --n-boot 1000 --output-dir reports/tables
 python3 -m src.plots --tables-dir reports/tables --output-dir reports/figures
 ```
 
@@ -193,7 +226,7 @@ python3 -m src.plots --tables-dir reports/tables --output-dir reports/figures
 │   ├── strategy.py                       # Causal OU horizon, carry-aware edge & hysteresis deadband
 │   ├── backtest.py                       # Track A (2-leg USD-numeraire) & Track B (4-leg RV) engine
 │   ├── stats.py                          # Lo Newey-West SE, PSR, DSR, Politis-Romano block bootstrap
-│   ├── evaluation.py                     # Ablation ladder, purged walk-forward, fee/latency sensitivity
+│   ├── evaluation.py                     # Strategy comparisons, purged walk-forward, fee/latency sensitivity
 │   ├── pipeline.py                       # End-to-end single-dataset & full-study CLI
 │   └── plots.py                          # Publication figure generator CLI
 ├── tests/                                # Modular invariant-driven pytest suite (0 skips)
