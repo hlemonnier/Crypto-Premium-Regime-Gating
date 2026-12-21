@@ -20,8 +20,8 @@ Economic formulation:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -146,7 +146,7 @@ def estimate_causal_ou_params(
     x = pd.to_numeric(dislocation, errors="coerce").astype(np.float64)
     x_lag = x.shift(1)
 
-    win_bars = max(20, int(round((cfg.ou_window_hours * 60.0) / max(bar_minutes, 1e-6))))
+    win_bars = max(20, round((cfg.ou_window_hours * 60.0) / max(bar_minutes, 1e-6)))
     min_obs = min(win_bars, max(15, int(cfg.ou_min_obs)))
 
     # Centered rolling covariance and variance shifted by 1 bar for strict causality
@@ -161,9 +161,9 @@ def estimate_causal_ou_params(
     valid_var = var.gt(1e-18) & cov.notna()
     phi_raw.loc[valid_var] = cov.loc[valid_var] / var.loc[valid_var]
 
-    h_min = max(1, int(round(cfg.horizon_min_minutes / max(bar_minutes, 1e-6))))
-    h_max = max(h_min, int(round(cfg.horizon_max_minutes / max(bar_minutes, 1e-6))))
-    h_def = int(np.clip(int(round(cfg.horizon_default_minutes / max(bar_minutes, 1e-6))), h_min, h_max))
+    h_min = max(1, round(cfg.horizon_min_minutes / max(bar_minutes, 1e-6)))
+    h_max = max(h_min, round(cfg.horizon_max_minutes / max(bar_minutes, 1e-6)))
+    h_def = int(np.clip(round(cfg.horizon_default_minutes / max(bar_minutes, 1e-6)), h_min, h_max))
 
     phi_arr = phi_raw.to_numpy(dtype=np.float64)
     n = phi_arr.size
@@ -190,7 +190,7 @@ def estimate_causal_ou_params(
 
         # Target horizon = 2 * OU half-life (captures ~75% convergence to parity/equilibrium)
         hl = math.log(2.0) / (-math.log(p))
-        h_t = int(np.clip(int(round(2.0 * hl)), h_min, h_max))
+        h_t = int(np.clip(round(2.0 * hl), h_min, h_max))
         horizon_bars[t] = h_t
         rev_frac[t] = float(np.clip(1.0 - (p ** h_t), 0.0, 0.90))
 
@@ -345,7 +345,7 @@ def build_strategy_signals(
     c1_bps = np.maximum(c1_bps, 0.0)
     crt_bps = 2.0 * c1_bps
 
-    max_hold_bars = max(1, int(round((cfg.max_holding_hours * 60.0) / max(bar_minutes, 1e-6))))
+    max_hold_bars = max(1, round((cfg.max_holding_hours * 60.0) / max(bar_minutes, 1e-6)))
     gamma = max(float(cfg.risk_aversion_gamma), 0.1)
     deadband = float(np.clip(cfg.rebalance_deadband, 0.0, 1.0))
     min_size = float(np.clip(cfg.min_trade_size, 0.0, 1.0))

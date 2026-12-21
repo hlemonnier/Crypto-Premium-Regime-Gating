@@ -14,9 +14,9 @@ Datasets built under `data/processed/` (plus committed compact fixture under `da
 from __future__ import annotations
 
 import argparse
+from collections.abc import Sequence
 from datetime import date
 from pathlib import Path
-from typing import Sequence
 
 from src.binance_data import build_binance_usdm_dataset
 from src.bybit_data import DEFAULT_BYBIT_SPOT_ASSETS, build_bybit_spot_dataset

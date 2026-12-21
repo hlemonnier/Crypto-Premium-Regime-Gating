@@ -53,7 +53,7 @@ def _make_synthetic_panel(n: int = 300, seed: int = 7) -> tuple[pd.DataFrame, np
 
 
 def test_decompose_premium_causality_and_no_synthetic_usdc_fabrication() -> None:
-    prices, fx_true, btc_idio = _make_synthetic_panel(n=260)
+    prices, _fx_true, _btc_idio = _make_synthetic_panel(n=260)
     cfg = DecompositionConfig()
 
     full = decompose_premium(prices, cfg=cfg, bar_freq="5min")
@@ -155,7 +155,6 @@ def test_hawkes_gradient_recovery_stationarity_and_causality() -> None:
     horizon = 2500.0
     sim_times: list[float] = []
     t_cur = 0.0
-    lam_star = mu_true
     while t_cur < horizon:
         # Upper bound intensity immediately after previous timestamp
         lam_ub = mu_true + sum(alpha_true * np.exp(-beta_true * (t_cur - tj)) for tj in sim_times[-30:])

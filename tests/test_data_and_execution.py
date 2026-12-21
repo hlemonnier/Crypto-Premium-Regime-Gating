@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import json
-from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -11,10 +9,9 @@ import pandas as pd
 import pytest
 
 from src.binance_data import sanitize_depth_series_causal
-from src.data_ingest import IngestConfig, build_wide_prices_panel, sanitize_ohlcv_causal
+from src.data_ingest import IngestConfig, sanitize_ohlcv_causal
 from src.execution_model import (
     EXECUTION_PRESETS,
-    ExecutionCostConfig,
     compute_four_leg_cost_series,
     compute_pair_cost_frame,
     get_execution_preset,

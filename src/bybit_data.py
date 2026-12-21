@@ -7,10 +7,12 @@ against `USDC` and `USDT`), since Binance USD-M USDC perpetuals launched in Janu
 from __future__ import annotations
 
 import argparse
+import logging
+import time
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-import time
-from typing import Any, Sequence
+from typing import Any
 
 import pandas as pd
 import requests
@@ -26,6 +28,8 @@ from src.utils import (
     write_json,
     write_parquet,
 )
+
+logger = logging.getLogger(__name__)
 
 BYBIT_KLINE_ENDPOINT = "https://api.bybit.com/v5/market/kline"
 DEFAULT_BYBIT_SPOT_ASSETS = ("BTC", "ETH", "SOL")
@@ -80,6 +84,7 @@ def _fetch_kline_chunk(
                 raise RuntimeError(f"Bybit API error for {symbol}: {payload.get('retCode')} {payload.get('retMsg')}")
             return payload.get("result", {}).get("list", []) or []
         except Exception as exc:
+            logger.debug("Kline request failed for %s on attempt %d", symbol, attempt + 1, exc_info=True)
             last_exc = exc
             if attempt < max_retries - 1:
                 time.sleep(1.0 * (2**attempt))
