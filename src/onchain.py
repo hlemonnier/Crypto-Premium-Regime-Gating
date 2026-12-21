@@ -14,10 +14,11 @@ Notes on microstructure & causality:
 
 from __future__ import annotations
 
+import logging
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-import warnings
 
 import numpy as np
 import pandas as pd
@@ -25,6 +26,7 @@ import requests
 
 from src.utils import parse_timestamp_utc
 
+logger = logging.getLogger(__name__)
 
 @dataclass(frozen=True)
 class OnchainConfig:
@@ -92,9 +94,12 @@ def fetch_defillama_stablecoin_prices(cfg: OnchainConfig) -> pd.DataFrame:
     response = requests.get(cfg.stablecoin_prices_url, timeout=cfg.request_timeout_sec)
     response.raise_for_status()
     payload = response.json()
-    if not isinstance(payload, list):
-        raise ValueError("Unexpected DefiLlama payload for stablecoin prices.")
+    if isinstance(payload, list):
+        return _daily_prices(payload, cfg)
+    raise ValueError("Unexpected DefiLlama payload for stablecoin prices.")
 
+
+def _daily_prices(payload: list[object], cfg: OnchainConfig) -> pd.DataFrame:
     rows: list[dict[str, object]] = []
     for point in payload:
         if not isinstance(point, dict):
@@ -105,7 +110,8 @@ def fetch_defillama_stablecoin_prices(cfg: OnchainConfig) -> pd.DataFrame:
             continue
         try:
             ts_int = int(ts)
-        except Exception:
+        except (ValueError, TypeError, OverflowError):
+            logger.debug("Skipping a stablecoin quote with an invalid timestamp")
             continue
         if ts_int <= 0:
             continue
@@ -117,7 +123,8 @@ def fetch_defillama_stablecoin_prices(cfg: OnchainConfig) -> pd.DataFrame:
             }
         )
 
-    frame = pd.DataFrame(rows).dropna(subset=["timestamp_utc"])
+    columns = ["timestamp_utc", "onchain_usdc_price", "onchain_usdt_price"]
+    frame = pd.DataFrame(rows, columns=columns).dropna(subset=["timestamp_utc"])
     frame = frame.sort_values("timestamp_utc").drop_duplicates("timestamp_utc", keep="last")
     return frame.reset_index(drop=True)
 
@@ -144,6 +151,7 @@ def load_onchain_daily(cfg: OnchainConfig) -> pd.DataFrame:
             if not cached.empty:
                 return cached
         except Exception as exc:
+            logger.debug("Reading the daily cache failed", exc_info=True)
             warnings.warn(f"Could not read on-chain cache {cache_path}: {exc}", stacklevel=2)
 
     fresh = fetch_defillama_stablecoin_prices(cfg)
@@ -172,6 +180,7 @@ def build_onchain_validation_frame(
     try:
         daily = daily_override.copy() if daily_override is not None else load_onchain_daily(cfg)
     except Exception as exc:
+        logger.debug("Loading daily validation data failed", exc_info=True)
         warnings.warn(f"DefiLlama fetch failed ({exc}); fail_closed={cfg.fail_closed_on_error}", stacklevel=2)
         return empty_onchain_frame(index, fail_closed=cfg.fail_closed_on_error)
 

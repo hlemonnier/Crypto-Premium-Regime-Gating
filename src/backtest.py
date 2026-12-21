@@ -20,8 +20,8 @@ Guarantees apples-to-apples, 100% tradeable PnL accounting across ALL variants:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -214,7 +214,6 @@ def extract_completed_trades(
     for t in range(n):
         prev = p[t - 1] if t > 0 else 0.0
         curr = p[t]
-        prev_sign = float(np.sign(prev))
         curr_sign = float(np.sign(curr))
 
         if not in_trade:
@@ -334,7 +333,7 @@ def run_tradeable_backtest(
 
     idx = prices.index
     bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
-    freq_str = bar_freq or f"{int(round(bar_minutes))}min"
+    freq_str = bar_freq or f"{round(bar_minutes)}min"
     ppy = periods_per_year_from_freq(freq_str)
 
     # Execution latency delay: signal at t executes at t + d close
@@ -449,7 +448,7 @@ def run_tradeable_backtest(
         decision_flip_rate = pos_flip_rate
 
     # Exact trade-level stats
-    n_trades = int(len(trades_df))
+    n_trades = len(trades_df)
     if n_trades > 0:
         trade_win_rate = float((trades_df["net_pnl"] > 0.0).mean())
         avg_trade_pnl_bps = float(trades_df["net_pnl"].mean() * 1e4)
@@ -469,7 +468,7 @@ def run_tradeable_backtest(
     metrics = {
         "track": track,
         "execution_delay_bars": int(delay),
-        "n_bars": int(len(net_pnl)),
+        "n_bars": len(net_pnl),
         "horizon_days": horizon_days,
         "cum_return": cum_return,
         "cum_return_bps": cum_return * 1e4,

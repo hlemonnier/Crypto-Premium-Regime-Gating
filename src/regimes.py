@@ -24,8 +24,8 @@ calibrated, unit-invariant, prefix-invariant layers:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 import math
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -127,8 +127,8 @@ def detect_depeg_gate(
     else:
         onchain_arr = np.zeros(len(fx_dev_bps), dtype=bool)
 
-    min_bars = max(1, int(math.ceil(float(depeg_min_minutes) / max(bar_minutes, 1e-6))))
-    cooldown_bars = max(1, int(math.ceil(float(depeg_cooldown_minutes) / max(bar_minutes, 1e-6))))
+    min_bars = max(1, math.ceil(float(depeg_min_minutes) / max(bar_minutes, 1e-6)))
+    cooldown_bars = max(1, math.ceil(float(depeg_cooldown_minutes) / max(bar_minutes, 1e-6)))
     delta_bps = abs(float(depeg_delta_bps))
     severe_bps = max(delta_bps, abs(float(depeg_severe_bps)))
     recover_bps = min(delta_bps, abs(float(depeg_recover_bps)))
@@ -436,9 +436,9 @@ def estimate_hawkes_causal(
     """
     ev = events.fillna(False).astype(bool).to_numpy()
     n = ev.shape[0]
-    warmup_bars = max(10, int(round((warmup_hours * 60.0) / max(bar_minutes, 1e-6))))
-    window_bars = max(10, int(round((window_hours * 60.0) / max(bar_minutes, 1e-6))))
-    refit_bars = max(1, int(round((refit_hours * 60.0) / max(bar_minutes, 1e-6))))
+    warmup_bars = max(10, round((warmup_hours * 60.0) / max(bar_minutes, 1e-6)))
+    window_bars = max(10, round((window_hours * 60.0) / max(bar_minutes, 1e-6)))
+    refit_bars = max(1, round((refit_hours * 60.0) / max(bar_minutes, 1e-6)))
     min_ev = max(3, int(min_events))
 
     n_t = np.full(n, np.nan, dtype=np.float64)
@@ -627,8 +627,8 @@ def estimate_ingarch_causal(
     """Strictly causal rolling discrete-time INGARCH(1,1) self-excitation filter."""
     y = events.fillna(False).astype(np.float64).to_numpy()
     n = y.shape[0]
-    window_bars = max(30, int(round((window_hours * 60.0) / max(bar_minutes, 1e-6))))
-    refit_bars = max(1, int(round((refit_hours * 60.0) / max(bar_minutes, 1e-6))))
+    window_bars = max(30, round((window_hours * 60.0) / max(bar_minutes, 1e-6)))
+    refit_bars = max(1, round((refit_hours * 60.0) / max(bar_minutes, 1e-6)))
     min_ev = max(3, int(min_events))
 
     n_t = np.full(n, np.nan, dtype=np.float64)

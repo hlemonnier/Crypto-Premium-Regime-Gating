@@ -59,7 +59,7 @@ def newey_west_lrv_ratio(returns: np.ndarray, max_lag: int | None = None) -> flo
 
     if max_lag is None:
         # Newey-West (1994) automatic bandwidth: floor(4 * (n / 100)^(2/9))
-        lag = int(math.floor(4.0 * ((n / 100.0) ** (2.0 / 9.0))))
+        lag = math.floor(4.0 * ((n / 100.0) ** (2.0 / 9.0)))
     else:
         lag = int(max_lag)
     lag = max(0, min(lag, n // 4))
@@ -254,7 +254,7 @@ def stationary_block_bootstrap_delta(
             "delta_es95_ci_high_bps": float("nan"),
         }
 
-    block_len = int(avg_block_len) if avg_block_len is not None else max(6, int(round(n ** (1.0 / 3.0))))
+    block_len = int(avg_block_len) if avg_block_len is not None else max(6, round(n ** (1.0 / 3.0)))
     p_restart = 1.0 / float(max(block_len, 1))
     rng = np.random.default_rng(int(seed))
     ann = math.sqrt(max(periods_per_year, 1.0))
@@ -273,7 +273,7 @@ def stationary_block_bootstrap_delta(
     # Generate stationary block bootstrap samples using geometric block lengths
     # Vectorized over blocks (orders of magnitude faster than per-bar Python loops).
     for k in range(n_boot):
-        n_blocks_est = max(16, int(math.ceil((n / max(block_len, 1)) * 2.5)))
+        n_blocks_est = max(16, math.ceil((n / max(block_len, 1)) * 2.5))
         lengths = rng.geometric(p_restart, size=n_blocks_est)
         while int(np.sum(lengths)) < n:
             lengths = np.concatenate([lengths, rng.geometric(p_restart, size=n_blocks_est)])

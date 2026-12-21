@@ -11,9 +11,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
-from dataclasses import fields
 import json
 import math
+from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
@@ -52,9 +52,9 @@ def load_config(path: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"Config not found: {cfg_path}")
     with cfg_path.open("r", encoding="utf-8") as handle:
         data = yaml.safe_load(handle) or {}
-    if not isinstance(data, dict):
-        raise ValueError("Top-level config must be a YAML mapping.")
-    return data
+    if isinstance(data, dict):
+        return data
+    raise ValueError("Top-level config must be a YAML mapping.")
 
 
 def _read_table(path: Path) -> pd.DataFrame:
@@ -121,7 +121,7 @@ def load_dataset(path: str | Path) -> dict[str, Any]:
     bar_freq = metadata.get("bar_freq")
     if not bar_freq:
         mins = infer_bar_minutes(prices.index)
-        bar_freq = f"{max(1, int(round(mins)))}min"
+        bar_freq = f"{max(1, round(mins))}min"
 
     return {
         "dataset_id": dataset_id,

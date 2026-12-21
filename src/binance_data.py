@@ -8,11 +8,13 @@ Fetches tradeable OHLCV `klines` (never untradeable `markPriceKlines`), real 8h
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime, timedelta, timezone
-from pathlib import Path
+import logging
 import time
-from typing import Any, Sequence
+from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
 from zipfile import ZipFile
 
 import numpy as np
@@ -36,6 +38,8 @@ from src.utils import (
     write_json,
     write_parquet,
 )
+
+logger = logging.getLogger(__name__)
 
 BINANCE_VISION_BASE = "https://data.binance.vision/data"
 
@@ -141,6 +145,7 @@ def download_file_cached(
                 raise
             last_exc = exc
         except Exception as exc:
+            logger.debug("Download attempt %d failed for %s", attempt + 1, destination.name, exc_info=True)
             if tmp_path.exists():
                 tmp_path.unlink(missing_ok=True)
             last_exc = exc
@@ -207,7 +212,7 @@ def load_funding_zip(path: Path) -> pd.DataFrame:
         return pd.DataFrame(columns=["timestamp_utc", "funding_rate"])
 
     cols = {str(c).strip().lower(): str(c) for c in df.columns}
-    ts_col = cols.get("calc_time") or cols.get("funding_time") or list(df.columns)[0]
+    ts_col = cols.get("calc_time") or cols.get("funding_time") or next(iter(df.columns))
     rate_col = cols.get("last_funding_rate") or cols.get("funding_rate") or list(df.columns)[-1]
 
     ts = parse_timestamp_utc(df[ts_col])
@@ -244,7 +249,7 @@ def load_bookdepth_zip(path: Path) -> pd.DataFrame:
         return pd.DataFrame(columns=["timestamp_utc", "bid_1pct_usd", "ask_1pct_usd", "depth_1pct_usd"])
 
     cols = {str(c).strip().lower(): str(c) for c in df.columns}
-    ts_col = cols.get("timestamp") or list(df.columns)[0]
+    ts_col = cols.get("timestamp") or next(iter(df.columns))
     pct_col = cols.get("percentage") or list(df.columns)[1]
     notional_col = cols.get("notional") or list(df.columns)[3]
 
@@ -331,6 +336,7 @@ def _download_batch(
                 path, _ = fut.result()
                 resolved[url] = path
             except Exception as exc:
+                logger.debug("Batch download failed for %s", dest.name, exc_info=True)
                 errors.append((url, exc))
     if errors:
         sample = "; ".join(f"{u} ({e})" for u, e in errors[:5])

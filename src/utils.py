@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta, timezone
 import json
-from pathlib import Path
 import re
-from typing import Any, Iterable, Sequence
+from collections.abc import Iterable, Sequence
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
 
-import numpy as np
 import pandas as pd
 
 SUPPORTED_QUOTES = ("USDC", "USDT")

@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import glob
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
-import glob
 from pathlib import Path
-from typing import Iterable, Mapping, Sequence
 from zipfile import ZipFile
 
 import numpy as np

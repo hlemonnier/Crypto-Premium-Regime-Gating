@@ -12,9 +12,9 @@ Structural guarantees:
 
 from __future__ import annotations
 
+import math
 from dataclasses import replace
 from itertools import product
-import math
 from typing import Any
 
 import numpy as np
@@ -38,7 +38,6 @@ from src.stats import (
 )
 from src.strategy import StrategyConfig, build_naive_signals, build_strategy_signals
 
-
 # ---------------------------------------------------------------------------
 # Faithful Legacy v1 Benchmark (Original Repo Logic, Honest Tradeable Accounting)
 # ---------------------------------------------------------------------------
@@ -60,9 +59,9 @@ def build_legacy_v1_signals(
     """
     idx = decomp.index
     bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
-    win_obs = max(4, int(math.ceil(60.0 / max(bar_minutes, 1e-6))))
-    min_per = max(2, int(math.ceil(win_obs * 0.25)))
-    min_q = max(20, int(round(120.0 / max(bar_minutes, 1.0))))
+    win_obs = max(4, math.ceil(60.0 / max(bar_minutes, 1e-6)))
+    min_per = max(2, math.ceil(win_obs * 0.25))
+    min_q = max(20, round(120.0 / max(bar_minutes, 1.0)))
 
     p_raw = pd.to_numeric(decomp["p_raw"], errors="coerce")
     fx_med = pd.to_numeric(decomp["fx_xsec"], errors="coerce")
@@ -84,7 +83,7 @@ def build_legacy_v1_signals(
     widen_flag = (T_t.ge(t_thr) | chi_t.ge(chi_thr)).fillna(False)
 
     # Original depeg flag: |fx_med| >= 0.002 for >= 5 minutes consecutive
-    depeg_bars = max(1, int(math.ceil(depeg_min_minutes / max(bar_minutes, 1e-6))))
+    depeg_bars = max(1, math.ceil(depeg_min_minutes / max(bar_minutes, 1e-6)))
     depeg_flag = (
         fx_med.abs().ge(depeg_delta_log).rolling(depeg_bars, min_periods=depeg_bars).sum().ge(depeg_bars).fillna(False)
     )
@@ -116,13 +115,9 @@ def build_legacy_v1_signals(
 
         mi = m_arr[t]
         exited = False
-        if curr_sign != 0.0:
-            if dec == "Risk-Off":
-                curr_sign = 0.0
-                exited = True
-            elif math.isfinite(mi) and (mi * curr_sign <= 0.0):
-                curr_sign = 0.0
-                exited = True
+        if curr_sign != 0.0 and (dec == "Risk-Off" or (math.isfinite(mi) and mi * curr_sign <= 0.0)):
+            curr_sign = 0.0
+            exited = True
 
         if (not exited) and dec == "Trade" and math.isfinite(mi) and mi != 0.0:
             sgn = 1.0 if mi > 0.0 else -1.0
@@ -157,7 +152,7 @@ def compute_regime_attribution(
     for r_name in ("calm", "stress", "depeg"):
         mask = reg.eq(r_name)
         sub = trade_log.loc[mask]
-        n_b = int(len(sub))
+        n_b = len(sub)
         if n_b == 0:
             continue
         active = (sub["pos_held"].abs() > 0.0) | (sub["turnover"] > 0.0)
@@ -210,7 +205,7 @@ def run_ablation_and_benchmarks(
 
     idx = prices.index
     bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
-    freq_str = bar_freq or f"{int(round(bar_minutes))}min"
+    freq_str = bar_freq or f"{round(bar_minutes)}min"
     ppy = periods_per_year_from_freq(freq_str)
 
     decomp = decompose_premium(prices, cfg=decomp_cfg, bar_freq=freq_str)
@@ -478,7 +473,7 @@ def run_purged_walkforward(
 
     idx = prices.index
     bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
-    freq_str = bar_freq or f"{int(round(bar_minutes))}min"
+    freq_str = bar_freq or f"{round(bar_minutes)}min"
     ppy = periods_per_year_from_freq(freq_str)
 
     folds = _build_monthly_walkforward_folds(
@@ -715,7 +710,7 @@ def run_purged_walkforward(
             {
                 "strategy": label,
                 "n_oos_bars": int(arr.size),
-                "n_folds": int(len(folds)),
+                "n_folds": len(folds),
                 "cum_return_bps": cum_ret * 1e4,
                 "max_drawdown_bps": mdd * 1e4,
                 "sharpe_ann": lo["sharpe_ann"],
@@ -791,7 +786,7 @@ def run_fee_latency_sensitivity(
 
     idx = prices.index
     bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
-    freq_str = bar_freq or f"{int(round(bar_minutes))}min"
+    freq_str = bar_freq or f"{round(bar_minutes)}min"
 
     decomp = decompose_premium(prices, cfg=decomp_cfg, bar_freq=freq_str)
     reg_fast = replace(regime_cfg, enable_ingarch=False, enable_hawkes=False)

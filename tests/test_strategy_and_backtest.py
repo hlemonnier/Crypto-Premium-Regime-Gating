@@ -11,7 +11,6 @@ import pytest
 
 from src.backtest import (
     BacktestConfig,
-    compute_funding_differential,
     compute_portfolio_one_way_cost_bps,
     run_tradeable_backtest,
 )

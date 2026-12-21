@@ -121,19 +121,19 @@ def test_purged_walkforward_embargo_separation_and_zero_oos_leakage() -> None:
         "rebalance_deadband": [0.25],
         "markov_enter_prob": [0.80],
     }
-    wf_kwargs = dict(
-        decomp_cfg=DecompositionConfig(proxy_assets=("ETH", "SOL")),
-        regime_cfg=RegimeConfig(enable_ingarch=False, enable_hawkes=False),
-        strategy_cfg=StrategyConfig(),
-        backtest_cfg=BacktestConfig(fee_bps_per_leg=0.5, execution_delay_bars=1),
-        grid_spec=small_grid,
-        min_train_months=3,
-        embargo_hours=embargo_hours,
-        min_train_trades=1,
-        bar_freq="1h",
-        n_boot=100,
-        seed=42,
-    )
+    wf_kwargs = {
+        "decomp_cfg": DecompositionConfig(proxy_assets=("ETH", "SOL")),
+        "regime_cfg": RegimeConfig(enable_ingarch=False, enable_hawkes=False),
+        "strategy_cfg": StrategyConfig(),
+        "backtest_cfg": BacktestConfig(fee_bps_per_leg=0.5, execution_delay_bars=1),
+        "grid_spec": small_grid,
+        "min_train_months": 3,
+        "embargo_hours": embargo_hours,
+        "min_train_trades": 1,
+        "bar_freq": "1h",
+        "n_boot": 100,
+        "seed": 42,
+    }
     wf_base = run_purged_walkforward(prices, **wf_kwargs)
 
     # 2. Massively perturb final OOS month (July 2024) — must NOT change:
