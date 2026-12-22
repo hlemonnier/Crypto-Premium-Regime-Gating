@@ -185,6 +185,9 @@ def build_onchain_validation_frame(
         return empty_onchain_frame(index, fail_closed=cfg.fail_closed_on_error)
 
     if daily.empty:
+        warnings.warn(
+            f"DefiLlama returned no usable stablecoin prices; fail_closed={cfg.fail_closed_on_error}", stacklevel=2
+        )
         return empty_onchain_frame(index, fail_closed=cfg.fail_closed_on_error)
 
     daily["timestamp_utc"] = parse_timestamp_utc(daily["timestamp_utc"])

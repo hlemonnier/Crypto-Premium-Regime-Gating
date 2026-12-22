@@ -50,6 +50,20 @@ def test_unexpected_provider_error_respects_configured_guard(closed):
     assert not result["onchain_data_available"].any()
 
 
+@pytest.mark.parametrize("closed", [True, False])
+@pytest.mark.parametrize("payload", [[], [{"date": "bad", "prices": {}}]])
+def test_provider_without_usable_prices_warns_that_validation_is_off(tmp_path, payload, closed):
+    """An empty download must stay visible, whichever way the guard is configured."""
+    index = pd.date_range("2023-02-01", periods=2, tz="UTC")
+    cfg = OnchainConfig(enabled=True, fail_closed_on_error=closed, cache_path=str(tmp_path / "daily.csv"))
+    with response(payload), pytest.warns(UserWarning, match="no usable"):
+        result = build_onchain_validation_frame(
+            index=index, stablecoin_proxy=pd.Series(1.0, index=index), cfg=cfg
+        )
+    assert (result["onchain_guardrail_fail_closed"] == closed).all()
+    assert not result["onchain_data_available"].any()
+
+
 def test_malformed_yaml_config_is_rejected(tmp_path):
     path = tmp_path / "config.yaml"
     path.write_text("- item")
