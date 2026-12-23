@@ -9,7 +9,12 @@ import pandas as pd
 import pytest
 
 from src.binance_data import sanitize_depth_series_causal
-from src.data_ingest import IngestConfig, sanitize_ohlcv_causal
+from src.data_ingest import (
+    IngestConfig,
+    read_ohlcv_file,
+    resample_ohlcv_bar_close,
+    sanitize_ohlcv_causal,
+)
 from src.execution_model import (
     EXECUTION_PRESETS,
     compute_four_leg_cost_series,
@@ -251,3 +256,42 @@ def test_real_pyarrow_roundtrip_and_committed_svb_fixture_contract(tmp_path: Pat
     out_pq = write_parquet(prices, tmp_path / "roundtrip.parquet")
     reloaded = read_table(out_pq, parse_index_utc=True)
     pd.testing.assert_frame_equal(prices, reloaded, check_freq=False)
+
+
+@pytest.mark.parametrize("flag", [False, True])
+@pytest.mark.parametrize("with_close_time", [False, True])
+def test_open_time_column_is_stamped_at_bar_close(tmp_path: Path, flag: bool, with_close_time: bool) -> None:
+    """A bar stamped at its open leaks its own close. Shifting `close_time` again delays it by a bar."""
+    opens = 1_704_067_200_000 + np.arange(3) * 60_000  # 2024-01-01 00:00 UTC onward
+    raw = pd.DataFrame({"open_time": opens, "close": [1.0, 2.0, 3.0], "volume": 1.0, "symbol": "BTCUSDC"})
+    if with_close_time:
+        raw["close_time"] = opens + 59_999
+    raw.to_csv(tmp_path / "klines.csv", index=False)
+
+    frame = read_ohlcv_file(tmp_path / "klines.csv", timestamps_are_open=flag)
+    grid = pd.date_range("2024-01-01 00:01:00", periods=3, freq="1min", tz="UTC")
+    bars, _ = resample_ohlcv_bar_close(frame.drop(columns="symbol"), bar_freq="1min", grid=grid)
+    assert bars["close"].tolist() == [1.0, 2.0, 3.0]
+
+
+def test_corrupt_first_print_does_not_erase_the_series() -> None:
+    """The first close has no reference, so a bad one must not reject every good close after it."""
+    closes = np.full(50, 20_000.0)
+    closes[0] = 2.0
+    raw = pd.DataFrame({"timestamp_utc": pd.date_range("2024-01-01 00:01:00", periods=50, freq="1min", tz="UTC"), "volume": 1.0})
+    for field in ("open", "high", "low", "close", "quote_volume"):
+        raw[field] = closes
+    clean = sanitize_ohlcv_causal(raw, IngestConfig())
+    # Bar 1 is rejected against the bad reference. Bar 2 confirms the new level.
+    assert len(clean) == 49
+    assert (clean["close"].iloc[1:] == 20_000.0).all()
+
+
+def test_zero_ffill_limit_leaves_missing_bars_empty() -> None:
+    grid = pd.date_range("2024-01-01 00:01:00", periods=3, freq="1min", tz="UTC")
+    raw = pd.DataFrame({"timestamp_utc": grid[[0, 2]], "volume": 1.0})
+    for field in ("open", "high", "low", "close", "quote_volume"):
+        raw[field] = [1.0, 3.0]
+    bars, missing = resample_ohlcv_bar_close(raw, bar_freq="1min", grid=grid, ffill_limit=0)
+    np.testing.assert_array_equal(bars["close"].to_numpy(), [1.0, np.nan, 3.0])
+    assert missing == pytest.approx(1 / 3)
