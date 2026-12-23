@@ -83,7 +83,7 @@ The [one-minute episode](reports/tables/bybit_svb_depeg_2023_1m/ablation_metrics
 
 ### 3.2 Purged & Embargoed 9-Month Walk-Forward Out-of-Sample (`binance_usdm_2024_2025_5m`)
 
-Expanding window (`min_train_months = 3`, `24h` embargo, 9 monthly test folds `2024-06` through `2025-02`, `78,624` OOS 5-minute bars, strictly train-only 36-combination grid):
+Expanding window (`min_train_months = 3`, `24h` embargo, 9 monthly test folds `2024-06` through `2025-02`, `78,624` OOS 5-minute bars, strictly train-only 36-combination grid). Each strategy runs as one account that starts flat at the first test bar. When a new month selects different parameters, the account pays to trade from the old position to the new one.
 
 | Strategy | OOS Cum Ret (bps) | MaxDD (bps) | Ann. Sharpe ± Lo SE | Lo $t$-stat ($p$) | PSR | DSR ($M$) | OOS Turnover |
 |---|---:|---:|---:|---:|---:|---:|---:|
