@@ -11,6 +11,7 @@ import pytest
 
 from src.backtest import (
     BacktestConfig,
+    compute_funding_differential,
     compute_portfolio_one_way_cost_bps,
     run_tradeable_backtest,
 )
@@ -288,3 +289,29 @@ def test_backtest_execution_delay_prefix_invariance_and_four_leg_accounting() ->
     # 4-leg funding = (BTC_USDC - BTC_USDT) - 1.0 * (ETH_USDC - ETH_USDT) = (+0.0004) - (-0.0001) = +0.0005
     assert t2["funding_pnl"].iloc[3] == pytest.approx(0.0004, abs=1e-13)
     assert t4["funding_pnl"].iloc[3] == pytest.approx(0.0005, abs=1e-13)
+
+
+def test_funding_settles_each_leg_on_its_own_schedule() -> None:
+    """A settlement on one leg is a real cash flow even when the other leg has none at that time."""
+    idx = pd.date_range("2024-01-01 00:05:00", periods=6, freq="5min", tz="UTC")
+    prices = pd.DataFrame({f"{a}{q}_close": 100.0 for a in ("BTC", "ETH") for q in ("USDC", "USDT")}, index=idx)
+    nan = float("nan")
+    funding = pd.DataFrame(
+        {
+            "BTCUSDC_funding": [0.0005, 0.0003, nan],
+            "BTCUSDT_funding": [nan, 0.0001, 0.0002],
+            "ETHUSDC_funding": [nan, 0.0004, nan],
+            "ETHUSDT_funding": [nan, 0.0001, 0.0001],
+        },
+        index=idx[[2, 3, 4]],
+    )
+    expected = {"2leg_direct": [0.0005, 0.0002, -0.0002], "4leg_hedged_rv": [0.0005, -0.0001, -0.0001]}
+    latest = {"2leg_direct": [0.0, 0.0002, 0.0001], "4leg_hedged_rv": [0.0, -0.0001, -0.0002]}
+    for track, flows in expected.items():
+        cfg = BacktestConfig(track=track, execution_delay_bars=0)
+        log, _, _ = run_tradeable_backtest(
+            prices, pd.Series(1.0, index=idx), usdc_usdt_rate=pd.Series(1.0, index=idx), cfg=cfg, funding=funding, bar_freq="5min"
+        )
+        np.testing.assert_allclose(log["funding_pnl"].iloc[2:5].to_numpy(), flows, atol=1e-15)
+        _, known = compute_funding_differential(idx, funding, cfg)
+        np.testing.assert_allclose(known.iloc[2:5].to_numpy(), latest[track], atol=1e-15)

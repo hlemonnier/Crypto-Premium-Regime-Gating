@@ -156,12 +156,13 @@ def compute_funding_differential(
     if ta_col not in funding.columns or tb_col not in funding.columns:
         return zero.rename("funding_settlement_unit"), zero.rename("funding_diff_8h_latest")
 
-    # Align settlement timestamps onto price index (exact timestamp match, zero elsewhere)
+    # Align settlement timestamps onto price index (exact timestamp match, zero elsewhere).
+    # Each leg settles on its own schedule, so a missing rate on one leg never cancels the other.
     f_ta = pd.to_numeric(funding[ta_col], errors="coerce").reindex(index)
     f_tb = pd.to_numeric(funding[tb_col], errors="coerce").reindex(index)
-    diff_settlement = (f_ta - f_tb).fillna(0.0)
+    diff_settlement = f_ta.fillna(0.0) - f_tb.fillna(0.0)
     # Strictly causal latest realized 8h funding diff (available after settlement)
-    diff_latest = (f_ta - f_tb).ffill().fillna(0.0)
+    diff_latest = (f_ta.ffill() - f_tb.ffill()).fillna(0.0)
 
     if str(cfg.track).strip().lower() == "4leg_hedged_rv":
         ha_col = f"{cfg.hedge_asset.upper()}{cfg.quote_a.upper()}_funding"
@@ -170,8 +171,8 @@ def compute_funding_differential(
             f_ha = pd.to_numeric(funding[ha_col], errors="coerce").reindex(index)
             f_hb = pd.to_numeric(funding[hb_col], errors="coerce").reindex(index)
             w = float(cfg.hedge_weight)
-            diff_settlement = diff_settlement - w * (f_ha - f_hb).fillna(0.0)
-            diff_latest = diff_latest - w * (f_ha - f_hb).ffill().fillna(0.0)
+            diff_settlement = diff_settlement - w * (f_ha.fillna(0.0) - f_hb.fillna(0.0))
+            diff_latest = diff_latest - w * (f_ha.ffill() - f_hb.ffill()).fillna(0.0)
 
     return (
         diff_settlement.rename("funding_settlement_unit"),
