@@ -315,3 +315,23 @@ def test_funding_settles_each_leg_on_its_own_schedule() -> None:
         np.testing.assert_allclose(log["funding_pnl"].iloc[2:5].to_numpy(), flows, atol=1e-15)
         _, known = compute_funding_differential(idx, funding, cfg)
         np.testing.assert_allclose(known.iloc[2:5].to_numpy(), latest[track], atol=1e-15)
+
+
+def test_sortino_uses_downside_deviation_over_all_bars() -> None:
+    """Averaging only the losing bars overstates downside risk and can push Sortino below Sharpe."""
+    idx = pd.date_range("2024-01-01 00:05:00", periods=6, freq="5min", tz="UTC")
+    # A held long-USDT leg returns +2%, -1%, +2%, 0%. The first two bars are flat, then entered.
+    usdt = np.array([100.0, 100.0, 102.0, 102.0 * 0.99, 102.0 * 0.99 * 1.02, 102.0 * 0.99 * 1.02])
+    prices = pd.DataFrame({"BTCUSDC_close": 100.0, "BTCUSDT_close": usdt}, index=idx)
+    log, _, metrics = run_tradeable_backtest(
+        prices,
+        pd.Series([0.0, 1.0, 1.0, 1.0, 1.0, 1.0], index=idx),
+        usdc_usdt_rate=pd.Series(1.0, index=idx),
+        cfg=BacktestConfig(execution_delay_bars=0),
+        one_way_cost_bps=pd.Series(0.0, index=idx),
+        bar_freq="5min",
+    )
+    np.testing.assert_allclose(log["net_pnl"].to_numpy(), [0.0, 0.0, 0.02, -0.01, 0.02, 0.0], atol=1e-12)
+    bars_per_year = 365.25 * 24 * 12
+    assert metrics["sortino_ann"] == pytest.approx(0.005 / math.sqrt(0.0001 / 6) * math.sqrt(bars_per_year), rel=1e-9)
+    assert metrics["sortino_ann"] > metrics["sharpe_ann"]

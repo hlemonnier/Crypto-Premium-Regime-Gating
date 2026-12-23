@@ -465,8 +465,9 @@ def run_tradeable_backtest(
     max_dd = float(drawdown.min()) if not drawdown.empty else 0.0
     calmar = float(ann_return / abs(max_dd)) if abs(max_dd) > 1e-9 else 0.0
 
-    downside = net_pnl.loc[net_pnl < 0.0]
-    down_std = float(np.sqrt(np.mean(np.square(downside.to_numpy(dtype=np.float64))))) if not downside.empty else 0.0
+    # Downside deviation averages over all bars, counting gains as zero
+    downside = net_pnl.clip(upper=0.0).to_numpy(dtype=np.float64)
+    down_std = float(np.sqrt(np.mean(np.square(downside)))) if downside.size > 0 else 0.0
     sortino_ann = float((net_pnl.mean() / down_std) * math.sqrt(ppy)) if down_std > 1e-15 else 0.0
     es95_bar_bps = float(expected_shortfall(net_pnl.to_numpy(dtype=np.float64), alpha=0.05) * 1e4)
 
