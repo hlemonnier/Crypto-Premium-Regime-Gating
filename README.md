@@ -75,6 +75,8 @@ The [study configuration](configs/config.yaml) uses a USD 100,000 clip per leg, 
 
 ## 3. Empirical Results
 
+> The committed tables and figures predate later fixes to outage P&L, fills at stale prices, one-sided funding settlements, costs at walk-forward parameter switches, the exit rule of the mean CUSUM and the Sortino formula. They have not been regenerated, so a new run can differ.
+
 ### 3.1 SVB Stablecoin Depeg (Bybit Spot 1m, Mar 2023)
 
 The [one-minute episode](reports/tables/bybit_svb_depeg_2023_1m/ablation_metrics.csv) isolates the effect of the circuit breaker. Adding it to the baseline reduced maximum drawdown from 1,381.69 to 76.03 bps. The **97.6%** reduction to 32.72 bps compares the baseline with **all of v2**. The spot replay uses the same cost assumptions as the perpetual study and sets borrowing costs to zero.
@@ -167,7 +169,7 @@ print(volume.sum(), rolling.median(), rolling.max())
 
 ### 3.6 Regime & Self-Excitation Diagnostics (August 2024 Yen Unwind, 1m)
 
-Bar-unit exponential Hawkes MLE converges on **85.7%** of rolling windows on Yen Unwind (`99.7%` on the 12m panel) with strictly stationary $n_t \le 0.564$, remaining below the `0.65` widen threshold while Layer-2 EWMA vol-ratio and Markov stress gating cleanly throttle risk without sawtooth position chatter (`4` trades, `7.0` turnover vs. `3,071` in legacy v1):
+Bar-unit exponential Hawkes MLE converges on **85.7%** of rolling windows on Yen Unwind with strictly stationary $n_t \le 0.564$, remaining below the `0.65` widen threshold while Layer-2 EWMA vol-ratio and Markov stress gating cleanly throttle risk without sawtooth position chatter (`4` trades, `7.0` turnover vs. `3,071` in legacy v1). On the 12-month panel the fit converges on `99.7%` of windows and $n_t$ peaks at `0.979`, above the `0.85` risk-off threshold of the optional gate:
 
 ![Regime and Self-Excitation Diagnostics](reports/figures/fig5_regime_diagnostics.png)
 
