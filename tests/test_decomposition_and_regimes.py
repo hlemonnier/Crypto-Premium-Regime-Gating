@@ -233,3 +233,23 @@ def test_ingarch_gradient_stationarity_and_causality() -> None:
             atol=1e-12,
             equal_nan=True,
         )
+
+
+def test_mean_shift_alarm_holds_stress_until_it_clears() -> None:
+    """A persistent mean shift trips only the mean CUSUM. The gate must not flip on every other bar."""
+    n = 500
+    idx = pd.date_range("2024-01-01 00:05:00", periods=n, freq="5min", tz="UTC")
+    rng = np.random.default_rng(1)
+    z = np.concatenate([rng.normal(0.0, 0.3, size=200), np.full(200, 0.9), np.full(100, -0.9)])
+    frame = pd.DataFrame(
+        {"fx_xsec": 0.0, "basis_raw": np.cumsum(rng.normal(0.0, 1e-5, size=n)), "z_innov": z, "fx_z_innov": 0.0},
+        index=idx,
+    )
+    cfg = RegimeConfig(enable_ingarch=False, enable_hawkes=False)
+    regime = build_regime_frame(frame, cfg=cfg, bar_freq="5min")
+
+    alarm = regime["cusum_mean"] >= cfg.cusum_mean_h
+    assert int(alarm.sum()) > 100
+    assert regime.loc[alarm, "stress_flag"].all()
+    # The alarm must still release once the statistic falls back below its threshold.
+    assert not regime.loc[~alarm, "stress_flag"].any()

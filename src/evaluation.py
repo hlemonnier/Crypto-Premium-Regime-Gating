@@ -526,37 +526,15 @@ def run_purged_walkforward(
         rc = replace(regime_cfg, markov_enter_prob=mp, enable_ingarch=False, enable_hawkes=False)
         regimes_by_mp[mp] = build_regime_frame(decomp_full, cfg=rc, bar_freq=freq_str)
 
-    # Benchmarks on the exact same full causal timeline (sliced strictly to OOS folds)
+    # Benchmark signals on the exact same full causal timeline
     sig_naive_full = build_naive_signals(
         decomp_full["p_raw"],
         entry_bps=bt_cfg.naive_entry_bps,
         exit_bps=bt_cfg.naive_exit_bps,
         depeg_flag=None,
     )
-    log_naive_full, _, _ = run_tradeable_backtest(
-        prices,
-        sig_naive_full["target_position"],
-        usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
-        cfg=bt_cfg,
-        funding=funding,
-        liquidity=liquidity,
-        one_way_cost_bps=c1_full,
-        action=sig_naive_full["action"],
-        bar_freq=freq_str,
-    )
 
     sig_legacy_full = build_legacy_v1_signals(decomp_full, bar_freq=freq_str)
-    log_legacy_full, _, _ = run_tradeable_backtest(
-        prices,
-        sig_legacy_full["target_position"],
-        usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
-        cfg=bt_cfg,
-        funding=funding,
-        liquidity=liquidity,
-        one_way_cost_bps=c1_full,
-        action=sig_legacy_full["action"],
-        bar_freq=freq_str,
-    )
 
     # Precompute full causal trade logs for each combo ONCE (strictly causal prefix-invariant!),
     # then select best combo on each fold STRICTLY using metrics over [train_start, train_end_purged]!
@@ -594,10 +572,9 @@ def run_purged_walkforward(
         combo_logs.append(tlog)
 
     fold_rows: list[dict[str, Any]] = []
-    oos_v2_parts: list[pd.Series] = []
-    oos_naive_parts: list[pd.Series] = []
-    oos_legacy_parts: list[pd.Series] = []
-    oos_turnover_v2: list[pd.Series] = []
+    selections: list[tuple[dict[str, float], float, int]] = []
+    v2_target = pd.Series(0.0, index=idx)
+    oos_mask = np.zeros(len(idx), dtype=bool)
     train_trial_sharpes_bar: list[float] = []
 
     for fold in folds:
@@ -635,17 +612,34 @@ def run_purged_walkforward(
                 best_train_trades = n_entries
 
         train_trial_sharpes_bar.extend(fold_train_srs_bar)
-        chosen = combos[best_idx]
+        selections.append((combos[best_idx], best_train_sr, best_train_trades))
+        v2_target.loc[te_mask] = combo_logs[best_idx]["pos_sig"].loc[te_mask]
+        oos_mask |= te_mask
 
-        # Evaluate frozen train-selected combo on strictly unseen OOS test fold
-        te_v2 = combo_logs[best_idx].loc[te_mask]
-        te_naive = log_naive_full.loc[te_mask]
-        te_legacy = log_legacy_full.loc[te_mask]
+    # Run each strategy as one account that starts flat at the first test bar. It pays to enter
+    # any position inherited from the training period and to trade between selected rules.
+    def _oos_account(target: pd.Series) -> pd.DataFrame:
+        log, _, _ = run_tradeable_backtest(
+            prices,
+            target.where(oos_mask, 0.0),
+            usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
+            cfg=bt_cfg,
+            funding=funding,
+            liquidity=liquidity,
+            one_way_cost_bps=c1_full,
+            bar_freq=freq_str,
+        )
+        return log
 
-        oos_v2_parts.append(te_v2["net_pnl"])
-        oos_naive_parts.append(te_naive["net_pnl"])
-        oos_legacy_parts.append(te_legacy["net_pnl"])
-        oos_turnover_v2.append(te_v2["turnover"])
+    log_v2 = _oos_account(v2_target)
+    log_naive = _oos_account(sig_naive_full["target_position"])
+    log_legacy = _oos_account(sig_legacy_full["target_position"])
+
+    for fold, (chosen, best_train_sr, best_train_trades) in zip(folds, selections, strict=True):
+        te_mask = (idx >= fold["test_start"]) & (idx <= fold["test_end"])
+        te_v2 = log_v2.loc[te_mask]
+        te_naive = log_naive.loc[te_mask]
+        te_legacy = log_legacy.loc[te_mask]
 
         lo_v2 = lo_sharpe_inference(te_v2["net_pnl"], periods_per_year=ppy)
         lo_nv = lo_sharpe_inference(te_naive["net_pnl"], periods_per_year=ppy)
@@ -679,10 +673,10 @@ def run_purged_walkforward(
     fold_df = pd.DataFrame(fold_rows)
 
     # Stitch continuous strictly-OOS return streams
-    stitched_v2 = pd.concat(oos_v2_parts).sort_index()
-    stitched_naive = pd.concat(oos_naive_parts).sort_index()
-    stitched_legacy = pd.concat(oos_legacy_parts).sort_index()
-    stitched_turn_v2 = pd.concat(oos_turnover_v2).sort_index()
+    stitched_v2 = log_v2.loc[oos_mask, "net_pnl"]
+    stitched_naive = log_naive.loc[oos_mask, "net_pnl"]
+    stitched_legacy = log_legacy.loc[oos_mask, "net_pnl"]
+    stitched_turn_v2 = log_v2.loc[oos_mask, "turnover"]
 
     stitched_returns = pd.DataFrame(
         {

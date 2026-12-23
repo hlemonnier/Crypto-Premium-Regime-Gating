@@ -8,18 +8,18 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.backtest import BacktestConfig
-from src.decomposition import DecompositionConfig
+from src.backtest import BacktestConfig, compute_portfolio_one_way_cost_bps
+from src.decomposition import DecompositionConfig, decompose_premium
 from src.evaluation import _build_monthly_walkforward_folds, run_purged_walkforward
 from src.pipeline import load_config, run_single_dataset
-from src.regimes import RegimeConfig
+from src.regimes import RegimeConfig, build_regime_frame
 from src.stats import (
     deflated_sharpe_ratio,
     lo_sharpe_inference,
     probabilistic_sharpe_ratio,
     stationary_block_bootstrap_delta,
 )
-from src.strategy import StrategyConfig
+from src.strategy import StrategyConfig, build_naive_signals, build_strategy_signals
 
 FIXTURE_PARQUET = Path("data/fixtures/bybit_svb_depeg_2023_5m.parquet")
 CONFIG_PATH = Path("configs/config.yaml")
@@ -190,3 +190,66 @@ def test_pipeline_single_dataset_fixture_e2e_determinism_and_depeg_protection(tm
     dd_v2 = float(met.loc["05_upgraded_v2", "max_drawdown_bps"])
     assert dd_naive < -500.0
     assert dd_v2 > dd_naive * 0.15  # >85% MaxDD cut (actually ~98.9% cut on real fixture!)
+
+
+@pytest.mark.parametrize("seed", [126, 136])
+def test_walkforward_matches_one_account_that_pays_for_parameter_switches(seed: int) -> None:
+    """Out-of-sample returns must match an account that starts flat and follows the selected rules.
+
+    Both seeds select different parameters for June and July, and the two rules hold different
+    positions at the month boundary: one switch opens a position and the other closes one.
+    """
+    prices = _make_five_month_hourly_panel(seed=seed)
+    decomp_cfg = DecompositionConfig(proxy_assets=("ETH", "SOL"))
+    regime_cfg = RegimeConfig(enable_ingarch=False, enable_hawkes=False)
+    bt_cfg = BacktestConfig(fee_bps_per_leg=0.5, execution_delay_bars=1)
+    wf = run_purged_walkforward(
+        prices,
+        decomp_cfg=decomp_cfg,
+        regime_cfg=regime_cfg,
+        strategy_cfg=StrategyConfig(),
+        backtest_cfg=bt_cfg,
+        grid_spec={
+            "entry_cost_multiplier": [1.0, 2.0, 3.0],
+            "carry_weight": [0.0],
+            "rebalance_deadband": [0.05, 0.6],
+            "markov_enter_prob": [0.80],
+        },
+        min_train_trades=1,
+        bar_freq="1h",
+        n_boot=20,
+    )
+    folds = wf["fold_metrics"]
+    decomp = decompose_premium(prices, cfg=decomp_cfg, bar_freq="1h")
+    regimes = build_regime_frame(decomp, cfg=regime_cfg, bar_freq="1h")
+    cost = compute_portfolio_one_way_cost_bps(prices, bt_cfg)
+    month = prices.index.tz_localize(None).to_period("M").astype(str)
+
+    v2_target = pd.Series(0.0, index=prices.index)
+    for fold in folds.itertuples():
+        rule = StrategyConfig(
+            entry_cost_multiplier=fold.selected_entry_cost_mult, carry_weight=0.0, rebalance_deadband=fold.selected_deadband
+        )
+        path = build_strategy_signals(decomp, regimes, one_way_cost_bps=cost, bar_freq="1h", cfg=rule)["target_position"]
+        v2_target[month == fold.test_month] = path[month == fold.test_month]
+    naive_target = build_naive_signals(decomp["p_raw"])["target_position"].where(np.isin(month, folds["test_month"]), 0.0)
+
+    usdc = prices["BTCUSDC_close"].to_numpy()
+    usdt = prices["BTCUSDT_close"].to_numpy()
+    rate = decomp["usdc_usdt_rate"].to_numpy()
+    oos = wf["stitched_returns"].index
+    for column, target in (("upgraded_v2_wf_oos", v2_target), ("naive_2leg_oos", naive_target)):
+        want = target.to_numpy()
+        ledger = np.zeros(len(want))
+        traded = np.zeros(len(want))
+        position = 0.0
+        for t in range(1, len(want)):
+            pair = -(usdc[t] / usdc[t - 1] - 1.0) * rate[t] / rate[t - 1] + usdt[t] / usdt[t - 1] - 1.0
+            ledger[t] = position * pair
+            traded[t] = abs(want[t - 1] - position)
+            ledger[t] -= traded[t] * cost.iloc[t] * 1e-4
+            position = want[t - 1]
+        in_test = prices.index.isin(oos)
+        np.testing.assert_allclose(wf["stitched_returns"][column].to_numpy(), ledger[in_test], atol=1e-13)
+        if column == "upgraded_v2_wf_oos":
+            assert folds["oos_v2_turnover"].sum() == pytest.approx(traded[in_test].sum(), abs=1e-12)

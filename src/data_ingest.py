@@ -87,13 +87,15 @@ def read_ohlcv_file(
     if column_map:
         df = df.rename(columns=dict(column_map))
 
-    ts_col = _pick_column(TIMESTAMP_CANDIDATES, df.columns)
+    # An `open_time` column holds bar opens with or without the flag. `close_time` never needs a shift.
+    candidates = ("open_time", *TIMESTAMP_CANDIDATES) if timestamps_are_open else TIMESTAMP_CANDIDATES
+    ts_col = _pick_column(candidates, df.columns)
     close_col = _pick_column(("close", "price", "last_price"), df.columns)
     if ts_col is None or close_col is None:
         raise ValueError(f"Could not infer timestamp/close columns in {file_path.name}: {list(df.columns)}")
 
     ts = parse_timestamp_utc(df[ts_col])
-    if timestamps_are_open:
+    if timestamps_are_open or ts_col == "open_time":
         ts = pd.Series(align_open_to_close_timestamp(ts, native_bar_freq), index=df.index)
 
     close = pd.to_numeric(df[close_col], errors="coerce")
@@ -128,7 +130,8 @@ def sanitize_ohlcv_causal(frame: pd.DataFrame, cfg: IngestConfig) -> pd.DataFram
     depeg crash bars), this filter only drops:
     1. NaN / non-positive prices or negative volumes.
     2. Single-bar corrupt prints exceeding `max_single_bar_abs_log_return` (default 0.50 = >65% jump)
-       compared strictly to the prior valid close.
+       compared strictly to the prior valid close. When the next print confirms the new level, that
+       print becomes the reference, so one bad close cannot reject the rest of the series.
     """
     if frame.empty:
         return frame.copy()
@@ -156,10 +159,12 @@ def sanitize_ohlcv_causal(frame: pd.DataFrame, cfg: IngestConfig) -> pd.DataFram
         last_valid = closes[0]
         limit = float(cfg.max_single_bar_abs_log_return)
         for i in range(1, len(closes)):
-            if abs(np.log(closes[i] / last_valid)) > limit:
-                keep[i] = False
-            else:
+            near_valid = abs(np.log(closes[i] / last_valid)) <= limit
+            confirms_rejected = not keep[i - 1] and abs(np.log(closes[i] / closes[i - 1])) <= limit
+            if near_valid or confirms_rejected:
                 last_valid = closes[i]
+            else:
+                keep[i] = False
         df = df.loc[keep].copy()
 
     return df.reset_index(drop=True)
@@ -200,7 +205,7 @@ def resample_ohlcv_bar_close(
 
     # Causal bounded forward-fill on close; fill OHLC of ffilled gaps with prior close and volume=0
     missing_mask = reindexed["close"].isna()
-    filled_close = reindexed["close"].ffill(limit=max(0, int(ffill_limit)))
+    filled_close = reindexed["close"].ffill(limit=int(ffill_limit)) if int(ffill_limit) > 0 else reindexed["close"]
     reindexed["close"] = filled_close
     for col in ("open", "high", "low"):
         reindexed[col] = reindexed[col].where(~missing_mask, filled_close)

@@ -8,7 +8,7 @@ The study compares a fixed-threshold trade, the same trade with a depeg circuit 
 
 - **Depeg risk.** During the March 2023 USDC depeg on Bybit spot, maximum drawdown was 1,381.7 bps for the baseline, 76.0 bps with the circuit breaker alone and 32.7 bps for v2. Even v2 lost 32.7 bps. This is one six-day episode.
 - **Fixed rules over 12 months.** On Binance USD-M perpetuals (March 2024 through February 2025, 105,120 five-minute bars), v2 reduced maximum drawdown from 53.47 to 46.77 bps but earned less than the baseline (+12.28 vs. +20.49 bps). The depeg gate never triggered on this panel.
-- **Walk-forward results.** With parameters selected on past data each month, v2 returned +63.10 bps over nine test months versus +34.20 bps for the baseline. The 95% bootstrap interval for the difference spans zero (−68.19 to +126.06 bps). The evidence for smaller tail losses is stronger than the evidence for higher returns.
+- **Walk-forward results.** With parameters selected on past data each month, v2 returned +61.27 bps over nine test months versus +32.38 bps for the baseline. The 95% bootstrap interval for the difference spans zero (−68.17 to +126.06 bps). The evidence for smaller tail losses is stronger than the evidence for higher returns.
 - **Fee assumptions.** The model takes fees as an input. It does not establish that a standalone account could obtain those rates. At 4 bps per leg per side, v2 took no trades. The [fee and delay scenarios](#35-fee-and-delay-scenarios) show how the set of trades changes.
 
 ---
@@ -38,6 +38,8 @@ Let $q_t$ be the target position and $\delta$ the execution delay in bars. The p
 r_t^{\mathrm{net}} = q_{t-1-\delta} \left(r_t^{\mathrm{pair,USD}} + \Delta F_t\right)
 - 10^{-4} \left|\Delta q_{t-\delta}\right| c_{\text{1-way}}(t).
 ```
+
+An order fills only in a bar where every leg trades. Otherwise it waits for the next such bar and the account keeps its current position. A position held through an outage takes the whole price move at the first bar where both legs have a price again.
 
 For a short USDC leg and a long USDT leg, $\Delta F_t$ equals the USDC funding rate minus the USDT funding rate at settlement and zero between settlements. The spot study has no perpetual funding.
 
@@ -81,18 +83,18 @@ The [one-minute episode](reports/tables/bybit_svb_depeg_2023_1m/ablation_metrics
 
 ### 3.2 Purged & Embargoed 9-Month Walk-Forward Out-of-Sample (`binance_usdm_2024_2025_5m`)
 
-Expanding window (`min_train_months = 3`, `24h` embargo, 9 monthly test folds `2024-06` through `2025-02`, `78,624` OOS 5-minute bars, strictly train-only 36-combination grid):
+Expanding window (`min_train_months = 3`, `24h` embargo, 9 monthly test folds `2024-06` through `2025-02`, `78,624` OOS 5-minute bars, strictly train-only 36-combination grid). Each strategy runs as one account that starts flat at the first test bar. When a new month selects different parameters, the account pays to trade from the old position to the new one.
 
 | Strategy | OOS Cum Ret (bps) | MaxDD (bps) | Ann. Sharpe ± Lo SE | Lo $t$-stat ($p$) | PSR | DSR ($M$) | OOS Turnover |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `legacy_v1_honest_oos` | `-9,998.45` | `-9,998.45` | `-204.12 ± 1.95` | `-104.48` (`0.000`) | `0.000` | `0.000` (1) | — |
-| `naive_2leg_oos` | `+34.20` | `-46.13` | `+0.243 ± 0.579` | `+0.42` (`0.674`) | `0.663` | `0.663` (1) | — |
-| **`upgraded_v2_wf_oos`** | **`+63.10`** | **`-40.78`** | **`+0.607 ± 0.581`** | **`+1.05` (`0.296`)** | **`0.852`** | **`0.289` (36)** | **`34.32`** |
+| `legacy_v1_honest_oos` | `-9,998.45` | `-9,998.45` | `-204.11 ± 1.95` | `-104.48` (`0.000`) | `0.000` | `0.000` (1) | — |
+| `naive_2leg_oos` | `+32.38` | `-46.13` | `+0.231 ± 0.579` | `+0.40` (`0.690`) | `0.655` | `0.655` (1) | — |
+| **`upgraded_v2_wf_oos`** | **`+61.27`** | **`-40.78`** | **`+0.590 ± 0.581`** | **`+1.02` (`0.310`)** | **`0.845`** | **`0.278` (36)** | **`35.32`** |
 
 **Politis-Romano Stationary Block-Bootstrap 95% CIs (`upgraded_v2_wf_oos` minus `naive_2leg_oos`)**:
-- $\Delta\text{Ann. Sharpe} = +0.364\ [-0.383, +1.103]$ ($P(\Delta\text{SR} > 0) = 85.6\%$)
-- $\Delta\text{CumRet} = +28.90\text{ bps}\ [-68.19, +126.06]$
-- $\Delta\text{MaxDD} = +5.35\text{ bps}\ [-8.88, +76.82]$
+- $\Delta\text{Ann. Sharpe} = +0.359\ [-0.391, +1.093]$ ($P(\Delta\text{SR} > 0) = 85.2\%$)
+- $\Delta\text{CumRet} = +28.89\text{ bps}\ [-68.17, +126.06]$
+- $\Delta\text{MaxDD} = +5.35\text{ bps}\ [-8.72, +77.21]$
 - **$\Delta\text{ES}_{95} = +0.474\text{ bps}\ [+0.383, +0.574]$** (statistically significant tail-risk reduction)
 
 ![Walk-Forward OOS Performance](reports/figures/fig2_walkforward_oos_equity.png)
@@ -165,7 +167,7 @@ print(volume.sum(), rolling.median(), rolling.max())
 
 ### 3.6 Regime & Self-Excitation Diagnostics (August 2024 Yen Unwind, 1m)
 
-Bar-unit exponential Hawkes MLE converges on **85.7%** of rolling windows on Yen Unwind (`99.7%` on the 12m panel) with strictly stationary $n_t \le 0.564$, remaining below the `0.65` widen threshold while Layer-2 EWMA vol-ratio and Markov stress gating cleanly throttle risk without sawtooth position chatter (`4` trades, `7.0` turnover vs. `3,071` in legacy v1):
+Bar-unit exponential Hawkes MLE converges on **85.7%** of rolling windows on Yen Unwind with strictly stationary $n_t \le 0.564$, remaining below the `0.65` widen threshold while Layer-2 EWMA vol-ratio and Markov stress gating cleanly throttle risk without sawtooth position chatter (`4` trades, `7.0` turnover vs. `3,071` in legacy v1). On the 12-month panel the fit converges on `99.7%` of windows and $n_t$ peaks at `0.979`, above the `0.85` risk-off threshold of the optional gate:
 
 ![Regime and Self-Excitation Diagnostics](reports/figures/fig5_regime_diagnostics.png)
 

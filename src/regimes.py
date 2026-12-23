@@ -753,6 +753,7 @@ def build_regime_frame(
                 stress_prob[t] <= cfg.markov_exit_prob
                 and vr_arr[t] <= cfg.vol_ratio_exit
                 and cusum_var[t] < cfg.cusum_var_h
+                and cusum_mean[t] < cfg.cusum_mean_h
             ):
                 in_stress = False
 
