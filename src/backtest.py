@@ -72,6 +72,21 @@ def _leg_close(prices: pd.DataFrame, asset: str, quote: str) -> pd.Series:
     raise KeyError(f"Missing price column for {asset.upper()}{quote.upper()}_close")
 
 
+def _traded_bars(prices: pd.DataFrame, asset: str, quote: str) -> pd.Series:
+    """True where the leg has a price from a trade in that bar, so an order can fill there.
+
+    Ingestion forward-fills short gaps with zero volume. That close is a carried price, not a
+    market. A leg with no positive volume anywhere has no volume data, so its price decides.
+    """
+    traded = _leg_close(prices, asset, quote).notna()
+    symbol = f"{asset.upper()}{quote.upper()}"
+    for col in (f"{symbol}_volume", f"{symbol}_quote_volume"):
+        if col in prices.columns:
+            has_volume = pd.to_numeric(prices[col], errors="coerce").gt(0.0)
+            return traded & has_volume if bool(has_volume.any()) else traded
+    return traded
+
+
 def _to_execution_cost_config(cfg: BacktestConfig) -> ExecutionCostConfig:
     return ExecutionCostConfig(
         name=f"fee_{cfg.fee_bps_per_leg:g}bps_per_leg",
@@ -169,7 +184,7 @@ def _pair_usd_return(
     asset: str,
     quote_a: str,
     quote_b: str,
-    fx_ratio: pd.Series,
+    fx_rate: pd.Series,
 ) -> pd.Series:
     """Exact USDT/USD-numeraire return for ShortPremium (short quote_a, long quote_b).
 
@@ -177,12 +192,22 @@ def _pair_usd_return(
       Short $1 of BTCUSDC (settled in USDC) earns -r_USDC in USDC = -r_USDC * (E_t / E_{t-1}) in USDT.
       Long  $1 of BTCUSDT (settled in USDT) earns +r_USDT in USDT.
       Net pair return = -r_USDC * (E_t / E_{t-1}) + r_USDT.
+
+    Marks use bars where both legs have a price. The first such bar after an outage carries the
+    whole move, with t-1 being the last bar before the outage.
     """
     pa = _leg_close(prices, asset, quote_a)
     pb = _leg_close(prices, asset, quote_b)
-    ra = pa.pct_change().fillna(0.0)
-    rb = pb.pct_change().fillna(0.0)
+    priced = pa.notna() & pb.notna()
+    ra = pa.where(priced).ffill().pct_change(fill_method=None)
+    rb = pb.where(priced).ffill().pct_change(fill_method=None)
+    fx_ratio = _fx_ratio(fx_rate.where(priced).ffill())
     return (-ra * fx_ratio + rb).fillna(0.0)
+
+
+def _fx_ratio(fx_rate: pd.Series) -> pd.Series:
+    """Rate change E_t / E_{t-1}, neutral until a first rate is known."""
+    return (fx_rate / fx_rate.shift(1)).replace([np.inf, -np.inf], np.nan).fillna(1.0)
 
 
 def extract_completed_trades(
@@ -336,20 +361,25 @@ def run_tradeable_backtest(
     freq_str = bar_freq or f"{round(bar_minutes)}min"
     ppy = periods_per_year_from_freq(freq_str)
 
-    # Execution latency delay: signal at t executes at t + d close
+    # Execution latency delay: signal at t executes at t + d close, or at the first later bar
+    # where every leg trades. Until then the account keeps the position it already has.
     delay = max(0, int(cfg.execution_delay_bars))
     pos_sig = pd.to_numeric(target_position.reindex(idx), errors="coerce").fillna(0.0).clip(lower=-1.0, upper=1.0)
-    pos_exec = pos_sig.shift(delay).fillna(0.0).rename("pos_exec")
+    fillable = pd.Series(True, index=idx)
+    for asset in (cfg.target_asset, cfg.hedge_asset) if track == "4leg_hedged_rv" else (cfg.target_asset,):
+        for quote in (cfg.quote_a, cfg.quote_b):
+            fillable &= _traded_bars(prices, asset, quote)
+    pos_exec = pos_sig.shift(delay).fillna(0.0).where(fillable).ffill().fillna(0.0).rename("pos_exec")
     pos_held = pos_exec.shift(1).fillna(0.0).rename("pos_held")
 
     # Exact USD/USDT numeraire rate ratio E_t / E_{t-1} (strictly causal)
-    fx_rate = pd.to_numeric(usdc_usdt_rate.reindex(idx), errors="coerce").ffill().fillna(1.0).clip(lower=0.1, upper=10.0)
-    fx_ratio = (fx_rate / fx_rate.shift(1)).replace([np.inf, -np.inf], np.nan).fillna(1.0)
+    fx_rate = pd.to_numeric(usdc_usdt_rate.reindex(idx), errors="coerce").ffill().clip(lower=0.1, upper=10.0)
+    fx_ratio = _fx_ratio(fx_rate)
 
     # Exact tradeable unit pair / 4-leg RV return
-    unit_ret = _pair_usd_return(prices, cfg.target_asset, cfg.quote_a, cfg.quote_b, fx_ratio)
+    unit_ret = _pair_usd_return(prices, cfg.target_asset, cfg.quote_a, cfg.quote_b, fx_rate)
     if track == "4leg_hedged_rv":
-        hedge_ret = _pair_usd_return(prices, cfg.hedge_asset, cfg.quote_a, cfg.quote_b, fx_ratio)
+        hedge_ret = _pair_usd_return(prices, cfg.hedge_asset, cfg.quote_a, cfg.quote_b, fx_rate)
         unit_ret = unit_ret - float(cfg.hedge_weight) * hedge_ret
 
     # Optional isolated USDC collateral mark-to-market drag when holding an open position

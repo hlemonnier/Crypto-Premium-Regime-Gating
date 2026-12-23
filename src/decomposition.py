@@ -462,10 +462,11 @@ def decompose_premium(
     basis_dislocation = (basis_smooth - basis_equilibrium).rename("basis_dislocation")
 
     # Causal USDC/USDT exchange rate for exact numeraire accounting
-    # Prefer direct spot USDCUSDT when present, otherwise cross-asset implied exp(-fx_hat)
+    # Prefer direct spot USDCUSDT when present, otherwise cross-asset implied exp(-fx_hat).
+    # A missing observation keeps the last rate. It stays NaN until a first rate is known.
     spot_rate = np.exp(-fx_spot)
     implied_rate = np.exp(-fx_hat)
-    usdc_usdt_rate = spot_rate.combine_first(implied_rate).fillna(1.0).rename("usdc_usdt_rate")
+    usdc_usdt_rate = spot_rate.combine_first(implied_rate).ffill().rename("usdc_usdt_rate")
 
     return pd.DataFrame(
         {

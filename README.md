@@ -39,6 +39,8 @@ r_t^{\mathrm{net}} = q_{t-1-\delta} \left(r_t^{\mathrm{pair,USD}} + \Delta F_t\r
 - 10^{-4} \left|\Delta q_{t-\delta}\right| c_{\text{1-way}}(t).
 ```
 
+An order fills only in a bar where every leg trades. Otherwise it waits for the next such bar and the account keeps its current position. A position held through an outage takes the whole price move at the first bar where both legs have a price again.
+
 For a short USDC leg and a long USDT leg, $\Delta F_t$ equals the USDC funding rate minus the USDT funding rate at settlement and zero between settlements. The spot study has no perpetual funding.
 
 The [execution model](src/execution_model.py) sums the two leg costs in basis points. With the study's zero rebalancing surcharge, the one-way cost for one unit of pair turnover is
