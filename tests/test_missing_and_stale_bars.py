@@ -14,6 +14,7 @@ Failure modes covered:
 from __future__ import annotations
 
 from datetime import date
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -24,7 +25,7 @@ from src.data_ingest import IngestConfig, build_wide_prices_panel
 from src.decomposition import DecompositionConfig, compute_log_spread, decompose_premium
 from src.strategy import build_naive_signals
 
-FREE = {"fee_bps_per_leg": 0.0, "half_spread_bps_per_leg": 0.0, "impact_coeff": 0.0}
+FREE: dict[str, Any] = {"fee_bps_per_leg": 0.0, "half_spread_bps_per_leg": 0.0, "impact_coeff": 0.0}
 NAN = float("nan")
 
 

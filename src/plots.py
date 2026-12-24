@@ -99,7 +99,7 @@ def _shade_regime_spans(
     starts = np.where(diff == 1)[0]
     ends = np.where(diff == -1)[0] - 1
     first = True
-    for s, e in zip(starts, ends):
+    for s, e in zip(starts, ends, strict=True):
         ax.axvspan(
             index[s],
             index[e],
@@ -365,14 +365,14 @@ def plot_fig2_walkforward_oos_equity(
     bars_v2 = ax3.bar(x + width / 2, v2_m, width, color=PALETTE["navy"], alpha=0.92, label="Upgraded v2 (Walk-Forward)")
     ax3.axhline(0.0, color=PALETTE["zero"], lw=0.85)
 
-    for bar, val in zip(bars_v2, v2_m):
+    for bar, val in zip(bars_v2, v2_m, strict=True):
         if abs(val) < 0.05:
             ax3.text(bar.get_x() + bar.get_width() / 2, 1.0, "flat", ha="center", va="bottom", fontsize=7.5, color=PALETTE["muted"], style="italic")
         else:
             va = "bottom" if val >= 0 else "top"
             dy = 0.8 if val >= 0 else -0.9
             ax3.text(bar.get_x() + bar.get_width() / 2, val + dy, f"{val:+.1f}", ha="center", va=va, fontsize=7.6, color=PALETTE["navy"], fontweight="bold")
-    for bar, val in zip(bars_nv, nv_m):
+    for bar, val in zip(bars_nv, nv_m, strict=True):
         va = "bottom" if val >= 0 else "top"
         dy = 0.8 if val >= 0 else -0.9
         ax3.text(bar.get_x() + bar.get_width() / 2, val + dy, f"{val:+.1f}", ha="center", va=va, fontsize=7.2, color=PALETTE["muted"])
@@ -438,15 +438,15 @@ def plot_fig3_ablation_and_stress(
     b_fnd = ax_l.barh(y, fund, h, color=PALETTE["teal"], alpha=0.85, label="Funding Carry PnL (bps)")
     b_mdd = ax_l.barh(y + h, mdd, h, color=PALETTE["crimson"], alpha=0.72, label="Max Drawdown (bps)")
 
-    for bar, val in zip(b_net, net):
+    for bar, val in zip(b_net, net, strict=True):
         ha = "left" if val >= 0 else "right"
         dx = 1.6 if val >= 0 else -1.6
         ax_l.text(val + dx, bar.get_y() + bar.get_height() / 2, f"{val:+.1f}", va="center", ha=ha, fontsize=7.6, color=PALETTE["navy"], fontweight="bold")
-    for bar, val in zip(b_fnd, fund):
+    for bar, val in zip(b_fnd, fund, strict=True):
         ha = "left" if val >= 0 else "right"
         dx = 1.6 if val >= 0 else -1.6
         ax_l.text(val + dx, bar.get_y() + bar.get_height() / 2, f"{val:+.1f}", va="center", ha=ha, fontsize=7.3, color=PALETTE["teal"])
-    for bar, val in zip(b_mdd, mdd):
+    for bar, val in zip(b_mdd, mdd, strict=True):
         ax_l.text(val - 1.6, bar.get_y() + bar.get_height() / 2, f"{val:.1f}", va="center", ha="right", fontsize=7.3, color=PALETTE["crimson"])
 
     ax_l.set_yticks(y)
@@ -525,7 +525,7 @@ def plot_fig3_ablation_and_stress(
     y_svb = np.arange(len(svb_cats))
     bars_svb = ax_rb.barh(y_svb, svb_dd, height=0.52, color=svb_colors, alpha=0.88)
     ax_rb.axvline(0.0, color=PALETTE["zero"], lw=0.85)
-    for bar, val in zip(bars_svb, svb_dd):
+    for bar, val in zip(bars_svb, svb_dd, strict=True):
         ax_rb.text(val - 25.0, bar.get_y() + bar.get_height() / 2, f"{val:,.1f} bps", va="center", ha="right", fontsize=8.0, fontweight="bold", color=PALETTE["ink"])
     ax_rb.set_yticks(y_svb)
     ax_rb.set_yticklabels(svb_cats)

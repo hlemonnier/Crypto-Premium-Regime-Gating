@@ -19,9 +19,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# Pinned so that a new linter or type checker release cannot turn CI red on its own.
+lint = [
+    "ruff==0.17.8",
+    "mypy==2.5.0",
+    "types-PyYAML>=6.0",
+    "types-requests>=2.31",
+]
 dev = [
+    "crypto-premium-regime-gating[lint]",
     "pytest>=8.0,<9.0",
-    "ruff>=0.6",
     "jupyter>=1.0",
 ]
 
@@ -32,3 +39,19 @@ include = ["src*"]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
 addopts = "-ra --strict-markers"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "W", "I", "B", "UP", "C4", "SIM", "PIE", "NPY"]
+
+[tool.mypy]
+files = ["src", "tests"]
+check_untyped_defs = true
+disallow_incomplete_defs = true
+warn_unreachable = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+
+# These packages ship no type information, so mypy checks our own code and numpy but not calls into them.
+[[tool.mypy.overrides]]
+module = ["pandas.*", "scipy.*", "matplotlib.*"]
+ignore_missing_imports = true

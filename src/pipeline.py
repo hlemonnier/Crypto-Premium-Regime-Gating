@@ -158,7 +158,7 @@ def _write_compact_parquet(df: pd.DataFrame, path: Path) -> None:
             compact[col] = compact[col].astype("float32")
         elif pd.api.types.is_integer_dtype(dtype):
             cmin, cmax = compact[col].min(), compact[col].max()
-            if pd.notna(cmin) and pd.notna(cmax) and -128 <= cmin and cmax <= 127:
+            if pd.notna(cmin) and pd.notna(cmax) and cmin >= -128 and cmax <= 127:
                 compact[col] = compact[col].astype("int8")
             else:
                 compact[col] = compact[col].astype("int32")
@@ -333,7 +333,7 @@ def run_full_study(
         )
         plot_frame = equity_frame
         if len(plot_frame) > 20_000:
-            agg_map = {col: "last" for col in plot_frame.columns}
+            agg_map = dict.fromkeys(plot_frame.columns, "last")
             for max_col in ("depeg_flag", "vol_ratio", "stress_prob", "cusum_var", "ingarch_n", "hawkes_n"):
                 if max_col in agg_map:
                     agg_map[max_col] = "max"
