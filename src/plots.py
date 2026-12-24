@@ -309,7 +309,13 @@ def plot_fig2_walkforward_oos_equity(
         es95_line = (
             f"ΔSR = +{b['delta_sharpe_ann']:.2f} [{b['delta_sharpe_ci_low']:.2f}, +{b['delta_sharpe_ci_high']:.2f}] "
             f"(P>0: {b['delta_sharpe_p_gt0']*100:.1f}%)  |  "
-            f"ΔES95 = +{b['delta_es95_bps']:.2f} bps [+{b['delta_es95_ci_low_bps']:.2f}, +{b['delta_es95_ci_high_bps']:.2f}]"
+            f"ΔES95 = {b['delta_es95_bps']:+.2f} bps [{b['delta_es95_ci_low_bps']:+.2f}, {b['delta_es95_ci_high_bps']:+.2f}]"
+        )
+    if "wf_oos_v2_vs_naive_same_exposure" in boot.index:
+        b = boot.loc["wf_oos_v2_vs_naive_same_exposure"]
+        es95_line += (
+            f"\nAt v2's average exposure: ΔES95 = {b['delta_es95_bps']:+.2f} bps "
+            f"[{b['delta_es95_ci_low_bps']:+.2f}, {b['delta_es95_ci_high_bps']:+.2f}]"
         )
 
     stats_text = (
@@ -384,7 +390,9 @@ def plot_fig2_walkforward_oos_equity(
     ax3.set_ylim(y_lo, y_hi)
     ax3.set_ylabel("Monthly Return (bps)")
     ax3.set_xlabel("Out-of-Sample Test Month (Purged Expanding Window, 24h Embargo, Train-Only 36-Combo Selection)")
-    ax3.set_title("C. Monthly Out-of-Sample Return Comparison (v2 Positive in 6 of 7 Active Months; Core Params Stable in 8/9 Folds)", loc="left", pad=6)
+    n_active = int((np.abs(v2_m) >= 0.05).sum())
+    n_positive = int((v2_m >= 0.05).sum())
+    ax3.set_title(f"C. Monthly Out-of-Sample Return Comparison (v2 Positive in {n_positive} of {n_active} Active Months)", loc="left", pad=6)
     ax3.grid(axis="y", alpha=0.7)
     ax3.legend(loc="upper left", ncol=2)
     _despine(ax3)
@@ -639,8 +647,8 @@ def plot_fig4_fee_latency_capacity(
         end_offsets = {
             ("upgraded_v2", 0.0): (6, 4, "left"),
             ("upgraded_v2", 2.0): (6, -10, "left"),
-            ("upgraded_v2", 1.0): (6, 4, "left"),
-            ("naive_2leg", 1.0): (6, -10, "left"),
+            ("upgraded_v2", 1.0): (6, -10, "left"),
+            ("naive_2leg", 1.0): (6, 4, "left"),
         }
         dx1, dy1, ha1 = end_offsets.get((strat, fee_val), (6, 0, "left"))
         ax2.annotate(f"{r0['cum_return_bps']:+.1f}", xy=(r0["delay_minutes"], r0["cum_return_bps"]), xytext=(-6, 0), textcoords="offset points", fontsize=7.6, color=color, fontweight="bold", ha="right", va="center")
@@ -791,12 +799,71 @@ def plot_fig5_regime_diagnostics(
     return output_path
 
 
+def plot_fig6_holdout(
+    tables_dir: Path,
+    output_path: Path,
+    style: PlotStyle = PlotStyle(),
+) -> Path:
+    """Figure 6: Fixed rules after the development period, on BTC and on an equal-weight book of four pairs."""
+    _apply_style(style)
+    path = tables_dir / "holdout" / "daily_returns_bps.csv"
+    if not path.exists():
+        raise FileNotFoundError(f"Missing holdout table: {path}")
+    daily = pd.read_csv(path, index_col="date_utc", parse_dates=True)
+    cum = ((1.0 + daily / 1e4).cumprod() - 1.0) * 1e4
+
+    rules = [
+        ("naive_2leg", "Baseline", PALETTE["slate"], "--", 1.4),
+        ("upgraded_v2", "v2", PALETTE["navy"], "-", 1.8),
+        ("calibrated_edge", "Calibrated edge", PALETTE["amber"], "-", 1.8),
+    ]
+    panels = [("BTC", "A. BTC only"), ("book", "B. Equal-weight book of BTC, ETH, SOL and BNB")]
+    fig, axes = plt.subplots(1, 2, figsize=(13.6, 5.2), sharey=True, dpi=style.dpi, gridspec_kw={"wspace": 0.22})
+    for ax, (pair, title) in zip(axes, panels, strict=True):
+        ax.axhline(0.0, color=PALETTE["zero"], lw=0.9)
+        final = cum[[f"{rule}/{pair}" for rule, *_ in rules]].iloc[-1]
+        for rule, label, color, ls, lw in rules:
+            curve = cum[f"{rule}/{pair}"]
+            value = final[f"{rule}/{pair}"]
+            ax.plot(curve.index, curve, color=color, lw=lw, ls=ls, label=label)
+            # Move two end labels apart when the lines finish close together.
+            close = final[(final - value).abs() < 25.0]
+            dy = 0 if len(close) == 1 else (6 if value == close.max() else -6)
+            ax.annotate(
+                f"{value:+.0f}",
+                xy=(curve.index[-1], value),
+                xytext=(5, dy),
+                textcoords="offset points",
+                va="center",
+                fontsize=8.5,
+                fontweight="bold",
+                color=PALETTE["ink"],
+            )
+        ax.set_title(title, loc="left", pad=6)
+        ax.grid(True, alpha=0.7)
+        _format_time_axis(ax, fmt="%b %Y", daily=False)
+        _despine(ax)
+    axes[0].set_ylabel("Cumulative net return (bps)")
+    axes[0].legend(loc="lower left")
+    fig.suptitle(
+        "March 2025 to November 2026, after the period used to choose every rule (5 min delay, 1 bp per leg per side)",
+        fontsize=12.0,
+        fontweight="bold",
+        color=PALETTE["ink"],
+        y=0.99,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
+    plt.close(fig)
+    return output_path
+
+
 def generate_all_figures(
     tables_dir: str | Path = "reports/tables",
     output_dir: str | Path = "reports/figures",
     style: PlotStyle = PlotStyle(),
 ) -> dict[str, Path]:
-    """Generate all curated study figures from exported study tables."""
+    """Generate the study figures whose tables are present. A figure with a missing input keeps its current file."""
     tdir = Path(tables_dir)
     odir = Path(output_dir)
     odir.mkdir(parents=True, exist_ok=True)
@@ -807,11 +874,14 @@ def generate_all_figures(
         ("fig3_ablation_and_stress", plot_fig3_ablation_and_stress, "fig3_ablation_and_stress.png"),
         ("fig4_fee_latency_capacity", plot_fig4_fee_latency_capacity, "fig4_fee_latency_capacity.png"),
         ("fig5_regime_diagnostics", plot_fig5_regime_diagnostics, "fig5_regime_diagnostics.png"),
+        ("fig6_holdout", plot_fig6_holdout, "fig6_holdout.png"),
     ]
     outputs: dict[str, Path] = {}
     for key, fn, filename in generators:
-        out = fn(tdir, odir / filename, style=style)
-        outputs[key] = out
+        try:
+            outputs[key] = fn(tdir, odir / filename, style=style)
+        except FileNotFoundError as exc:
+            print(f"Skipped {key}: {exc}")
     return outputs
 
 

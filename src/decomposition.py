@@ -298,7 +298,7 @@ def decompose_premium(
     - basis_smooth     : Kalman-denoised idiosyncratic basis b_{t|t}
     - basis_pred       : one-step-ahead predicted basis b_{t|t-1}
     - basis_equilibrium: slow causal EWMA equilibrium of basis_smooth
-    - basis_dislocation: basis_smooth - basis_equilibrium (tradeable mispricing)
+    - basis_dislocation: basis_smooth - basis_equilibrium (diagnostic, not a tradeable return)
     - basis_innov      : basis_raw - basis_pred
     - basis_vol        : causal EWMA volatility of basis changes (log units)
     - z_innov          : standardized 1-step Kalman innovation of basis_raw
