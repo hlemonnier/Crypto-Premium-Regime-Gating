@@ -500,7 +500,14 @@ def run_purged_walkforward(
             "bootstrap": pd.DataFrame(),
         }
 
-    # Build hyperparameter grid (compact, economically interpretable)
+    # Build hyperparameter grid (compact, economically interpretable).
+    # A parameter that the given grid leaves out keeps its configured value.
+    configured = {
+        "entry_cost_multiplier": strategy_cfg.entry_cost_multiplier,
+        "carry_weight": strategy_cfg.carry_weight,
+        "rebalance_deadband": strategy_cfg.rebalance_deadband,
+        "markov_enter_prob": regime_cfg.markov_enter_prob,
+    }
     default_grid = {
         "entry_cost_multiplier": [1.0, 1.5, 2.0],
         "carry_weight": [0.0, 0.5, 1.0],
@@ -508,10 +515,12 @@ def run_purged_walkforward(
         "markov_enter_prob": [0.75, 0.90],
     }
     gs = grid_spec or default_grid
-    entry_mults = [float(x) for x in gs.get("entry_cost_multiplier", default_grid["entry_cost_multiplier"])]
-    carry_ws = [float(x) for x in gs.get("carry_weight", default_grid["carry_weight"])]
-    deadbands = [float(x) for x in gs.get("rebalance_deadband", default_grid["rebalance_deadband"])]
-    markov_ps = [float(x) for x in gs.get("markov_enter_prob", default_grid["markov_enter_prob"])]
+    unknown = sorted(set(gs) - set(configured))
+    if unknown:
+        raise ValueError(f"Unknown walk-forward grid parameters: {unknown}. Expected a subset of {sorted(configured)}.")
+    entry_mults, carry_ws, deadbands, markov_ps = (
+        [float(x) for x in gs.get(name, [value])] for name, value in configured.items()
+    )
 
     combos = [
         {

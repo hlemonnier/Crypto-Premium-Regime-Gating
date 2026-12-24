@@ -16,7 +16,7 @@ from src.evaluation import (
     _build_monthly_walkforward_folds,
     run_purged_walkforward,
 )
-from src.pipeline import load_config, run_single_dataset
+from src.pipeline import _extract_configs, load_config, run_single_dataset
 from src.regimes import RegimeConfig, build_regime_frame
 from src.stats import (
     deflated_sharpe_ratio,
@@ -237,6 +237,27 @@ def test_pipeline_single_dataset_fixture_e2e_determinism_and_depeg_protection(tm
     dd_v2 = float(met.loc["05_upgraded_v2", "max_drawdown_bps"])
     assert dd_naive < -500.0
     assert dd_v2 > dd_naive * 0.15  # >85% MaxDD cut (actually ~98.9% cut on real fixture!)
+
+
+def test_unknown_settings_are_rejected_and_missing_grid_parameters_keep_their_configured_value() -> None:
+    config = load_config(CONFIG_PATH)
+    _extract_configs(config)
+    config["regimes"] = {**config["regimes"], "depeg_delta_bp": 20.0}
+    with pytest.raises(ValueError, match="depeg_delta_bp"):
+        _extract_configs(config)
+
+    prices = _make_five_month_hourly_panel(seed=55)
+    kwargs: dict[str, Any] = {
+        "decomp_cfg": DecompositionConfig(proxy_assets=("ETH", "SOL")),
+        "strategy_cfg": StrategyConfig(rebalance_deadband=0.4),
+        "bar_freq": "1h",
+        "n_boot": 10,
+    }
+    with pytest.raises(ValueError, match="max_holding_hours"):
+        run_purged_walkforward(prices, grid_spec={"max_holding_hours": [24.0, 48.0]}, **kwargs)
+    wf = run_purged_walkforward(prices, grid_spec={"entry_cost_multiplier": [1.0, 1.5]}, **kwargs)
+    assert wf["n_trials"] == 2
+    assert (wf["fold_metrics"]["selected_deadband"] == 0.4).all()
 
 
 @pytest.mark.parametrize("seed", [126, 136])

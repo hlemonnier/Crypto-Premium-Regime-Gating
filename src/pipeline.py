@@ -34,16 +34,10 @@ from src.strategy import StrategyConfig
 
 def _build_dataclass(cls: Any, data: dict[str, Any] | None) -> Any:
     raw = data or {}
-    valid = {f.name for f in fields(cls)}
-    kwargs: dict[str, Any] = {}
-    for k, v in raw.items():
-        if k not in valid:
-            continue
-        if isinstance(v, list) and k == "proxy_assets":
-            kwargs[k] = tuple(v)
-        else:
-            kwargs[k] = v
-    return cls(**kwargs)
+    unknown = sorted(set(raw) - {f.name for f in fields(cls)})
+    if unknown:
+        raise ValueError(f"Unknown {cls.__name__} settings: {unknown}")
+    return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in raw.items()})
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
