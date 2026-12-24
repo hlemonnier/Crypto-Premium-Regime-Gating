@@ -421,6 +421,8 @@ def plot_fig3_ablation_and_stress(
     if not ab_path.exists():
         raise FileNotFoundError(f"Missing ablation table: {ab_path}")
     ab = pd.read_csv(ab_path)
+    if "bybit_svb_depeg_2023_1m" not in set(ab["dataset_id"]):
+        raise FileNotFoundError(f"No bybit_svb_depeg_2023_1m rows in {ab_path}")
 
     variant_labels = {
         "01_naive_2leg": "Baseline",

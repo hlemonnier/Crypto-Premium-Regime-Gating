@@ -241,7 +241,7 @@ python3 -m src.pipeline --dataset data/fixtures/bybit_svb_depeg_2023_5m.parquet 
 
 ### Full Real Market Reproduction (Public Archives)
 
-Downloads public historical trade klines, 8-hour funding rates, spot `USDCUSDT` klines, and $\pm 1\%$ depth telemetry from `data.binance.vision` and Bybit v5 API, runs the full study (12m Binance 5m + three 1m stress episodes + 9-month purged walk-forward + fee/latency grid) and the later months of section 3.7, and regenerates all tables and figures. The published intervals use 1,000 bootstrap replications. The CLI defaults to 500. Bybit refuses connections from some countries, including the United States. Without its data the study runs on the Binance sets, and the figure script leaves Figure 1 as it is.
+Downloads public historical trade klines, 8-hour funding rates, spot `USDCUSDT` klines, and $\pm 1\%$ depth telemetry from `data.binance.vision` and Bybit v5 API, runs the full study (12m Binance 5m + three 1m stress episodes + 9-month purged walk-forward + fee/latency grid) and the later months of section 3.7, and regenerates all tables and figures. The published intervals use 1,000 bootstrap replications. The CLI defaults to 500. Bybit refuses connections from some countries, including the United States. There, pass the four `binance_*` names to `--datasets` in the first command. The study then covers the Binance sets only, and the figure script leaves Figures 1 and 3 as they are.
 
 ```bash
 python3 -m src.fetch_study_data
