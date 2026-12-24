@@ -35,7 +35,6 @@ from src.stats import (
     max_drawdown_from_returns,
     periods_per_year_from_freq,
     probabilistic_sharpe_ratio,
-    stationary_block_bootstrap_delta,
     stationary_block_bootstrap_deltas,
 )
 from src.strategy import (
@@ -181,6 +180,15 @@ def compute_regime_attribution(
             }
         )
     return pd.DataFrame(rows)
+
+
+def _bootstrap_block_bars(n_bars: int, bar_minutes: float, cfg: StrategyConfig) -> int:
+    """Mean bootstrap block: the longest planned holding period, or a tenth of a short sample.
+
+    Shorter blocks cut open trades apart, so losses that later reverse no longer do so.
+    """
+    holding_bars = round((cfg.max_holding_hours * 60.0) / max(bar_minutes, 1e-6))
+    return max(1, min(holding_bars, n_bars // 10))
 
 
 # ---------------------------------------------------------------------------
@@ -365,6 +373,7 @@ def run_ablation_and_benchmarks(
         {name: logs[name]["net_pnl"] for name in references},
         periods_per_year=ppy,
         n_boot=n_boot,
+        avg_block_len=_bootstrap_block_bars(len(idx), bar_minutes, strategy_cfg),
         seed=seed,
     )
     boot_rows = [{"comparison": f"05_upgraded_v2_vs_{name}", **delta} for name, delta in deltas.items()]
@@ -587,7 +596,6 @@ def run_purged_walkforward(
     selections: list[tuple[dict[str, float], float, int]] = []
     v2_target = pd.Series(0.0, index=idx)
     oos_mask = np.zeros(len(idx), dtype=bool)
-    train_trial_sharpes_bar: list[float] = []
 
     for fold in folds:
         tr_mask = (idx >= fold["train_start"]) & (idx <= fold["train_end_purged"])
@@ -622,7 +630,6 @@ def run_purged_walkforward(
                 best_train_sr = tr_sr_ann
                 best_train_trades = n_entries
 
-        train_trial_sharpes_bar.extend(fold_train_srs_bar)
         selections.append((combos[best_idx], best_train_sr, best_train_trades))
         v2_target.loc[te_mask] = combo_logs[best_idx]["pos_sig"].loc[te_mask]
         oos_mask |= te_mask
@@ -696,17 +703,26 @@ def run_purged_walkforward(
         }
     )
 
-    trial_sr_std = float(np.std(train_trial_sharpes_bar, ddof=1)) if len(train_trial_sharpes_bar) > 1 else None
+    # Same rule and risk per unit of position, held at v2's average size
+    v2_size = float(log_v2.loc[oos_mask, "pos_held"].abs().mean())
+    naive_size = float(log_naive.loc[oos_mask, "pos_held"].abs().mean())
+    stitched_matched = stitched_naive * (v2_size / naive_size if naive_size > 0.0 else 0.0)
+
+    # Dispersion across trials on the last, longest training window
+    trial_sr_std = float(np.std(fold_train_srs_bar, ddof=1)) if len(fold_train_srs_bar) > 1 else None
 
     summary_rows: list[dict[str, Any]] = []
     for label, ser, trials in (
         ("upgraded_v2_wf_oos", stitched_v2, n_trials),
         ("naive_2leg_oos", stitched_naive, 1),
+        ("naive_2leg_same_exposure_oos", stitched_matched, 1),
         ("legacy_v1_honest_oos", stitched_legacy, 1),
     ):
         lo = lo_sharpe_inference(ser, periods_per_year=ppy)
-        psr = probabilistic_sharpe_ratio(ser)
-        dsr = deflated_sharpe_ratio(ser, n_trials=trials, trial_sr_std_bar=trial_sr_std if trials > 1 else None)
+        psr = probabilistic_sharpe_ratio(ser, inference=lo)
+        dsr = deflated_sharpe_ratio(
+            ser, n_trials=trials, trial_sr_std_bar=trial_sr_std if trials > 1 else None, inference=lo
+        )
         arr = ser.to_numpy(dtype=np.float64)
         cum_ret = float(np.prod(1.0 + np.clip(arr, -0.999999, None)) - 1.0)
         mdd = max_drawdown_from_returns(arr)
@@ -730,28 +746,19 @@ def run_purged_walkforward(
         )
     stitched_summary = pd.DataFrame(summary_rows)
 
-    boot_rows = [
+    deltas = stationary_block_bootstrap_deltas(
+        stitched_v2,
         {
-            "comparison": "wf_oos_v2_vs_naive",
-            **stationary_block_bootstrap_delta(
-                stitched_v2,
-                stitched_naive,
-                periods_per_year=ppy,
-                n_boot=n_boot,
-                seed=seed,
-            ),
+            "wf_oos_v2_vs_naive": stitched_naive,
+            "wf_oos_v2_vs_naive_same_exposure": stitched_matched,
+            "wf_oos_v2_vs_legacy_v1": stitched_legacy,
         },
-        {
-            "comparison": "wf_oos_v2_vs_legacy_v1",
-            **stationary_block_bootstrap_delta(
-                stitched_v2,
-                stitched_legacy,
-                periods_per_year=ppy,
-                n_boot=n_boot,
-                seed=seed + 1,
-            ),
-        },
-    ]
+        periods_per_year=ppy,
+        n_boot=n_boot,
+        avg_block_len=_bootstrap_block_bars(len(stitched_v2), bar_minutes, strategy_cfg),
+        seed=seed,
+    )
+    boot_rows = [{"comparison": name, **delta} for name, delta in deltas.items()]
 
     return {
         "fold_metrics": fold_df,

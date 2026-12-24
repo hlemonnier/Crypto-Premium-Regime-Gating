@@ -24,6 +24,7 @@ from src.regimes import (
     build_regime_frame,
 )
 from src.stats import (
+    newey_west_lrv_ratio,
     stationary_block_bootstrap_delta,
     stationary_block_bootstrap_deltas,
 )
@@ -341,12 +342,15 @@ def test_bootstrap_matches_direct_resampling_with_the_same_random_stream() -> No
     keep = np.isfinite(a) & np.isfinite(b)
     m = int(keep.sum())
 
-    def statistics(r: np.ndarray) -> np.ndarray:
+    def statistics(r: np.ndarray, lrv_ratio: float) -> np.ndarray:
         equity = np.cumprod(1.0 + r)
         drawdown = equity / np.maximum(np.maximum.accumulate(equity), 1.0) - 1.0
-        tail = r[r <= np.quantile(r, 0.05)]
-        return np.array([r.mean() / r.std(ddof=1) * math.sqrt(252.0), equity[-1], drawdown.min(), tail.mean() * 1e4])
+        worst = np.sort(r)
+        whole = int(0.05 * m)
+        tail = (worst[:whole].sum() + (0.05 * m - whole) * worst[whole]) / (0.05 * m)
+        return np.array([r.mean() / r.std(ddof=1) * math.sqrt(252.0 / lrv_ratio), equity[-1], drawdown.min(), tail * 1e4])
 
+    ratio_a, ratio_b = newey_west_lrv_ratio(a[keep]), newey_west_lrv_ratio(b[keep])
     stream = np.random.default_rng(seed)
     draws = np.empty((n_boot, 4))
     for k in range(n_boot):
@@ -354,11 +358,11 @@ def test_bootstrap_matches_direct_resampling_with_the_same_random_stream() -> No
         n_blocks = int(np.searchsorted(np.cumsum(lengths), m)) + 1
         starts = stream.integers(0, m, size=n_blocks)
         path = np.concatenate([np.arange(s, s + w) % m for s, w in zip(starts, lengths[:n_blocks], strict=True)])[:m]
-        draws[k] = statistics(a[keep][path]) - statistics(b[keep][path])
+        draws[k] = statistics(a[keep][path], ratio_a) - statistics(b[keep][path], ratio_b)
 
     kwargs: dict[str, Any] = {"periods_per_year": 252.0, "n_boot": n_boot, "avg_block_len": block, "seed": seed}
     got = stationary_block_bootstrap_delta(a, b, **kwargs)
-    observed = statistics(a[keep]) - statistics(b[keep])
+    observed = statistics(a[keep], ratio_a) - statistics(b[keep], ratio_b)
     names = ("delta_sharpe_ann", "delta_cum_return", "delta_max_dd", "delta_es95_bps")
     np.testing.assert_allclose([got[name] for name in names], observed, rtol=1e-10)
     for q, suffix in ((0.025, "low"), (0.975, "high")):
