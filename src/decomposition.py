@@ -139,28 +139,41 @@ def adaptive_kalman_1d(
     else:
         r_arr = np.maximum(np.asarray(r_obs, dtype=np.float64), 1e-16)
 
+    # A missing noise variance takes the causal median of the values seen so far
+    r_filled = r_arr.copy()
+    for t in np.flatnonzero(~np.isfinite(r_arr)):
+        r_filled[t] = max(float(np.nanmedian(r_arr[: t + 1])) if t > 0 else 1e-8, 1e-16)
+
+    return _adaptive_kalman_recursion(y, r_filled, q_base=q_base, adapt_z=adapt_z, sigma_floor=sigma_floor)
+
+
+def _adaptive_kalman_recursion(
+    observations: np.ndarray,
+    r_obs: np.ndarray,
+    *,
+    q_base: float,
+    adapt_z: float,
+    sigma_floor: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Bar-by-bar recursion behind adaptive_kalman_1d, for finite noise variances ``r_obs``."""
+    n = observations.shape[0]
     q0 = max(float(q_base), 1e-16)
     adapt_sq = max(float(adapt_z), 1.0) ** 2
     s_floor_sq = max(float(sigma_floor), 1e-12) ** 2
 
-    x_filt = np.full(n, np.nan, dtype=np.float64)
-    x_pred = np.full(n, np.nan, dtype=np.float64)
-    p_filt = np.full(n, np.nan, dtype=np.float64)
-    innov = np.full(n, np.nan, dtype=np.float64)
-    z_innov = np.full(n, np.nan, dtype=np.float64)
+    x_filt = [math.nan] * n
+    x_pred = [math.nan] * n
+    p_filt = [math.nan] * n
+    innov = [math.nan] * n
+    z_innov = [math.nan] * n
 
     initialized = False
     x_curr = 0.0
     p_curr = 0.0
 
-    for t in range(n):
-        yt = y[t]
-        rt = r_arr[t]
-        if not np.isfinite(rt):
-            rt = max(float(np.nanmedian(r_arr[: t + 1])) if t > 0 else 1e-8, 1e-16)
-
+    for t, (yt, rt) in enumerate(zip(observations.tolist(), r_obs.tolist(), strict=True)):
         if not initialized:
-            if np.isfinite(yt):
+            if math.isfinite(yt):
                 x_curr = yt
                 p_curr = rt
                 x_filt[t] = x_curr
@@ -176,7 +189,7 @@ def adaptive_kalman_1d(
         p_p = p_curr + q0
         x_pred[t] = x_p
 
-        if not np.isfinite(yt):
+        if not math.isfinite(yt):
             x_curr = x_p
             p_curr = p_p
             x_filt[t] = x_curr
@@ -203,7 +216,13 @@ def adaptive_kalman_1d(
         # Report z_innov normalized against the pre-adaptation predictive scale
         z_innov[t] = v / math.sqrt(s_base)
 
-    return x_filt, x_pred, p_filt, innov, z_innov
+    return (
+        np.array(x_filt, dtype=np.float64),
+        np.array(x_pred, dtype=np.float64),
+        np.array(p_filt, dtype=np.float64),
+        np.array(innov, dtype=np.float64),
+        np.array(z_innov, dtype=np.float64),
+    )
 
 
 def _kalman_fuse_fx(
@@ -224,83 +243,29 @@ def _kalman_fuse_fx(
     the direct USDCUSDT spot log-rate (with variance r_spot).
     """
     n = proxy_matrix.shape[0]
-    q0 = max(float(q_base), 1e-16)
     rp = max(float(r_proxy), 1e-16)
     rs = max(float(r_spot), 1e-16)
-    adapt_sq = max(float(adapt_z), 1.0) ** 2
-    s_floor_sq = max(float(sigma_floor), 1e-12) ** 2
 
-    x_filt = np.full(n, np.nan, dtype=np.float64)
-    x_pred = np.full(n, np.nan, dtype=np.float64)
-    p_filt = np.full(n, np.nan, dtype=np.float64)
-    z_innov = np.full(n, np.nan, dtype=np.float64)
+    # Cross-sectional median of the valid proxies. NaN sorts last, so they fill the first columns.
+    valid = np.isfinite(proxy_matrix)
+    n_valid = valid.sum(axis=1)
+    ordered = np.sort(np.where(valid, proxy_matrix, np.nan), axis=1)
+    rows = np.arange(n)
+    y_proxy = 0.5 * (ordered[rows, np.maximum(n_valid - 1, 0) // 2] + ordered[rows, n_valid // 2])
+    r_p_eff = rp / np.maximum(n_valid, 1)
+    has_proxy = n_valid > 0
+    has_spot = np.isfinite(spot_fx) if use_spot else np.zeros(n, dtype=bool)
 
-    initialized = False
-    x_curr = 0.0
-    p_curr = 0.0
+    # Precision-weighted composite measurement when both are present
+    r_both = 1.0 / ((1.0 / r_p_eff) + (1.0 / rs))
+    y_both = ((y_proxy / r_p_eff) + (spot_fx / rs)) * r_both
+    sensors = [has_proxy & has_spot, has_spot, has_proxy]
+    y_eff = np.select(sensors, [y_both, spot_fx, y_proxy], default=np.nan)
+    r_eff = np.select(sensors, [r_both, np.full(n, rs), r_p_eff], default=rp)
 
-    for t in range(n):
-        row = proxy_matrix[t]
-        valid_proxies = row[np.isfinite(row)]
-        has_proxy = valid_proxies.size > 0
-        y_proxy = float(np.median(valid_proxies)) if has_proxy else np.nan
-        r_p_eff = rp / max(1, valid_proxies.size) if has_proxy else np.nan
-
-        y_spot = float(spot_fx[t]) if (use_spot and np.isfinite(spot_fx[t])) else np.nan
-        has_spot = np.isfinite(y_spot)
-
-        # Precision-weighted composite measurement when both are present
-        if has_proxy and has_spot:
-            inv_r = (1.0 / r_p_eff) + (1.0 / rs)
-            r_eff = 1.0 / inv_r
-            y_eff = ((y_proxy / r_p_eff) + (y_spot / rs)) * r_eff
-        elif has_spot:
-            y_eff = y_spot
-            r_eff = rs
-        elif has_proxy:
-            y_eff = y_proxy
-            r_eff = r_p_eff
-        else:
-            y_eff = np.nan
-            r_eff = rp
-
-        if not initialized:
-            if np.isfinite(y_eff):
-                x_curr = y_eff
-                p_curr = r_eff
-                x_filt[t] = x_curr
-                x_pred[t] = y_eff
-                p_filt[t] = p_curr
-                z_innov[t] = 0.0
-                initialized = True
-            continue
-
-        x_p = x_curr
-        p_p = p_curr + q0
-        x_pred[t] = x_p
-
-        if not np.isfinite(y_eff):
-            x_curr = x_p
-            p_curr = p_p
-            x_filt[t] = x_curr
-            p_filt[t] = p_curr
-            continue
-
-        v = y_eff - x_p
-        s_base = max(p_p + r_eff, s_floor_sq)
-        if (v * v) / s_base > adapt_sq:
-            q_eff = max(q0, (v * v) - r_eff)
-            p_p = p_curr + q_eff
-
-        s_eff = max(p_p + r_eff, s_floor_sq)
-        k_gain = p_p / s_eff
-        x_curr = x_p + k_gain * v
-        p_curr = max((1.0 - k_gain) * p_p, 1e-16)
-
-        x_filt[t] = x_curr
-        p_filt[t] = p_curr
-        z_innov[t] = v / math.sqrt(s_base)
-
+    x_filt, x_pred, p_filt, _, z_innov = _adaptive_kalman_recursion(
+        y_eff, r_eff, q_base=q_base, adapt_z=adapt_z, sigma_floor=sigma_floor
+    )
     return x_filt, x_pred, p_filt, z_innov
 
 
