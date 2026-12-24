@@ -59,6 +59,18 @@ class StrategyConfig:
     max_holding_hours: float = 120.0
 
 
+@dataclass(frozen=True)
+class CalibratedEdgeConfig:
+    """Weights and thresholds of the calibrated-edge rule, chosen on March 2024 to February 2025."""
+
+    fx_weight: float = 0.5
+    basis_weight: float = 1.0
+    funding_weight: float = 2.0
+    smooth_halflife_minutes: float = 30.0
+    entry_cost_multiple: float = 1.0
+    exit_edge_bps: float = -1.5
+
+
 def pava_isotonic_increasing(y: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
     """Exact Pool-Adjacent-Violators Algorithm (PAVA) for non-decreasing isotonic regression."""
     y_arr = np.asarray(y, dtype=np.float64)
@@ -453,6 +465,64 @@ def build_strategy_signals(
             "round_trip_cost_bps": crt_bps,
             "entry_hurdle_bps": entry_hurdle_bps,
             "unconstrained_target": unconstrained_target,
+            "target_position": np.array(target_pos, dtype=np.float64),
+            "action": np.array(action, dtype=object),
+        },
+        index=idx,
+    )
+
+
+def build_calibrated_edge_signals(
+    decomp: pd.DataFrame,
+    regimes: pd.DataFrame,
+    *,
+    one_way_cost_bps: pd.Series,
+    funding_diff_8h: pd.Series | None = None,
+    bar_freq: str | None = None,
+    cfg: CalibratedEdgeConfig | None = None,
+) -> pd.DataFrame:
+    """Trade full size when a fixed-weight forecast of the pair's gain exceeds its round-trip cost.
+
+        edge = fx_weight * EWMA(fx) + basis_weight * EWMA(p_raw - fx) + funding_weight * funding_diff
+
+    The weights say how much of each part a position earns over about three days: half of a
+    stablecoin deviation reverts, nearly all of the perpetual basis does, and the latest funding
+    differential persists for about two settlements. The position closes once the edge has crossed
+    zero by ``-exit_edge_bps``, and it stays flat while the depeg gate is on.
+    """
+    cfg = cfg or CalibratedEdgeConfig()
+    idx = decomp.index
+    halflife = max(1.0, cfg.smooth_halflife_minutes / infer_bar_minutes(idx, bar_freq=bar_freq))
+
+    # Spot USDCUSDT when available, otherwise the median spread of the other pairs
+    fx = decomp["fx_spot"].combine_first(decomp["fx_xsec"]).ffill()
+    fx_bps = (fx * 1e4).ewm(halflife=halflife, adjust=False).mean()
+    basis_bps = ((decomp["p_raw"] - fx) * 1e4).ewm(halflife=halflife, adjust=False).mean()
+    funding_bps = funding_diff_8h.reindex(idx).ffill().fillna(0.0) * 1e4 if funding_diff_8h is not None else 0.0
+    edge_bps = cfg.fx_weight * fx_bps + cfg.basis_weight * basis_bps + cfg.funding_weight * funding_bps
+    hurdle_bps = cfg.entry_cost_multiple * 2.0 * one_way_cost_bps.reindex(idx)
+    depeg = regimes["depeg_flag"].reindex(idx).fillna(False).astype(bool)
+
+    target_pos: list[float] = []
+    action: list[str] = []
+    curr = 0.0
+    for depeg_t, edge_t, hurdle_t in zip(depeg.tolist(), edge_bps.tolist(), hurdle_bps.tolist(), strict=True):
+        act = "Hold" if curr != 0.0 else "Flat"
+        if depeg_t:
+            curr, act = 0.0, "Risk-Off"
+        elif curr == 0.0:
+            # A missing edge or hurdle compares false, so the account stays flat
+            if abs(edge_t) > hurdle_t:
+                curr, act = math.copysign(1.0, edge_t), "Enter"
+        elif curr * edge_t <= cfg.exit_edge_bps:
+            curr, act = 0.0, "Flat"
+        target_pos.append(curr)
+        action.append(act)
+
+    return pd.DataFrame(
+        {
+            "expected_edge_bps": edge_bps,
+            "entry_hurdle_bps": hurdle_bps,
             "target_position": np.array(target_pos, dtype=np.float64),
             "action": np.array(action, dtype=object),
         },

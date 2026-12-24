@@ -9,6 +9,7 @@ Datasets built under `data/processed/` (plus committed compact fixture under `da
    + real 8h funding + spot USDCUSDT + causally sanitized ±1% bookDepth telemetry).
 4. `binance_march_vol_2024_1m` (2024-03-11 .. 2024-03-16, 6 days, 1-min Binance USD-M perps
    + real 8h funding + spot USDCUSDT + causally sanitized ±1% bookDepth telemetry).
+5. `binance_usdm_2024_2026_5m` (2024-03-01 .. 2026-11-29, dataset 1 continued for the holdout).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ STUDY_DATASETS = (
     "binance_march_vol_2024_1m",
     "binance_yen_unwind_2024_1m",
     "binance_usdm_2024_2025_5m",
+    "binance_usdm_2024_2026_5m",
 )
 
 
@@ -97,11 +99,17 @@ def fetch_all_study_datasets(
             max_workers=max_workers,
         )
 
-    if "binance_usdm_2024_2025_5m" in selected:
-        outputs["binance_usdm_2024_2025_5m"] = build_binance_usdm_dataset(
-            dataset_id="binance_usdm_2024_2025_5m",
+    # Dataset 5 stops a day before month end, because the funding archive for the next month was not out
+    for dataset_id, end in (
+        ("binance_usdm_2024_2025_5m", date(2025, 2, 28)),
+        ("binance_usdm_2024_2026_5m", date(2026, 11, 29)),
+    ):
+        if dataset_id not in selected:
+            continue
+        outputs[dataset_id] = build_binance_usdm_dataset(
+            dataset_id=dataset_id,
             start=date(2024, 3, 1),
-            end=date(2025, 2, 28),
+            end=end,
             bar_freq="5min",
             assets=DEFAULT_ASSETS,
             include_usdcusdt_spot=True,

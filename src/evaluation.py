@@ -13,6 +13,7 @@ Structural guarantees:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import product
 from typing import Any
@@ -38,7 +39,9 @@ from src.stats import (
     stationary_block_bootstrap_deltas,
 )
 from src.strategy import (
+    CalibratedEdgeConfig,
     StrategyConfig,
+    build_calibrated_edge_signals,
     build_naive_signals,
     build_strategy_signals,
     estimate_causal_ou_params,
@@ -898,3 +901,169 @@ def run_fee_latency_sensitivity(
                     )
 
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Fixed Rules Across Pairs, Before and After the Development Period
+# ---------------------------------------------------------------------------
+
+def daily_returns(net_pnl: pd.Series) -> pd.Series:
+    """Compound bar-close returns by UTC day. The bar closing at midnight belongs to the day before."""
+    day = (net_pnl.index - pd.Timedelta(1, "ns")).floor("D")
+    return (1.0 + net_pnl).groupby(day).prod() - 1.0
+
+
+def _count_entries(pos_exec: pd.Series) -> int:
+    """Number of times an account that starts flat opens a position or flips its side."""
+    side = np.sign(pos_exec.to_numpy(dtype=np.float64))
+    return int(np.sum((side != 0.0) & (side != np.concatenate([[0.0], side[:-1]]))))
+
+
+def _rule_targets(
+    decomp: pd.DataFrame,
+    regimes: pd.DataFrame,
+    *,
+    one_way_cost_bps: pd.Series,
+    funding_diff_8h: pd.Series | None,
+    bar_freq: str,
+    strategy_cfg: StrategyConfig,
+    edge_cfg: CalibratedEdgeConfig,
+    backtest_cfg: BacktestConfig,
+) -> dict[str, pd.Series]:
+    """Target positions of the baseline, v2 and the calibrated-edge rule on one pair."""
+    naive = build_naive_signals(decomp["p_raw"], entry_bps=backtest_cfg.naive_entry_bps, exit_bps=backtest_cfg.naive_exit_bps)
+    inputs: dict[str, Any] = {
+        "one_way_cost_bps": one_way_cost_bps,
+        "funding_diff_8h": funding_diff_8h,
+        "bar_freq": bar_freq,
+    }
+    v2_cfg = replace(strategy_cfg, use_depeg_gate=True, use_regime_gate=True, use_self_exciting_gate=False)
+    return {
+        "naive_2leg": naive["target_position"],
+        "upgraded_v2": build_strategy_signals(decomp, regimes, **inputs, cfg=v2_cfg)["target_position"],
+        "calibrated_edge": build_calibrated_edge_signals(decomp, regimes, **inputs, cfg=edge_cfg)["target_position"],
+    }
+
+
+def run_cross_pair_comparison(
+    prices: pd.DataFrame,
+    *,
+    windows: Mapping[str, tuple[pd.Timestamp, pd.Timestamp]],
+    assets: Sequence[str],
+    funding: pd.DataFrame | None = None,
+    decomp_cfg: DecompositionConfig | None = None,
+    regime_cfg: RegimeConfig | None = None,
+    strategy_cfg: StrategyConfig | None = None,
+    edge_cfg: CalibratedEdgeConfig | None = None,
+    backtest_cfg: BacktestConfig | None = None,
+    scenarios: Sequence[tuple[float, int]] | None = None,
+    bar_freq: str | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Run fixed rules on every pair and as one equally weighted book, in each time window.
+
+    A window (start, end] is a separate account that starts flat and pays to enter any position its
+    rule already holds. Earlier bars only warm up the filters. ``scenarios`` lists the
+    (fee_bps_per_leg, execution_delay_bars) pairs to run and defaults to the configured one.
+
+    Returns ``summary``, one row per window, scenario, rule and pair, and ``returns``, the per-bar
+    net returns under the first scenario.
+    """
+    decomp_cfg = decomp_cfg or DecompositionConfig()
+    regime_cfg = replace(regime_cfg or RegimeConfig(), enable_ingarch=False, enable_hawkes=False)
+    strategy_cfg = strategy_cfg or StrategyConfig()
+    edge_cfg = edge_cfg or CalibratedEdgeConfig()
+    backtest_cfg = replace(backtest_cfg or BacktestConfig(), track="2leg_direct")
+    scenarios = scenarios or [(backtest_cfg.fee_bps_per_leg, backtest_cfg.execution_delay_bars)]
+
+    idx = prices.index
+    freq_str = bar_freq or f"{round(infer_bar_minutes(idx))}min"
+    if funding is not None and not funding.empty:
+        funding = funding.reindex(idx)
+
+    logs: dict[tuple[str, float, int, str, str], pd.DataFrame] = {}
+    for asset in assets:
+        others = tuple(a for a in assets if a != asset)
+        decomp = decompose_premium(prices, cfg=replace(decomp_cfg, target_asset=asset, proxy_assets=others), bar_freq=freq_str)
+        regimes = build_regime_frame(decomp, cfg=regime_cfg, bar_freq=freq_str)
+        for fee, delay in scenarios:
+            bt = replace(backtest_cfg, target_asset=asset, fee_bps_per_leg=float(fee), execution_delay_bars=int(delay))
+            cost = compute_portfolio_one_way_cost_bps(prices, bt)
+            _, funding_diff = compute_funding_differential(idx, funding, bt)
+            targets = _rule_targets(
+                decomp,
+                regimes,
+                one_way_cost_bps=cost,
+                funding_diff_8h=funding_diff if bt.include_funding else None,
+                bar_freq=freq_str,
+                strategy_cfg=strategy_cfg,
+                edge_cfg=edge_cfg,
+                backtest_cfg=bt,
+            )
+            for window, (start, end) in windows.items():
+                inside = (idx > start) & (idx <= end)
+                for rule, target in targets.items():
+                    log = build_trade_log(
+                        prices,
+                        target.where(inside, 0.0),
+                        usdc_usdt_rate=decomp["usdc_usdt_rate"],
+                        cfg=bt,
+                        funding=funding,
+                        one_way_cost_bps=cost,
+                        bar_freq=freq_str,
+                    )
+                    logs[window, fee, delay, rule, asset] = log.loc[inside]
+
+    flows = ["net_pnl", "gross_pnl", "funding_pnl", "costs", "turnover"]
+    holdings = {asset: [asset] for asset in assets} | {"book": list(assets)}
+    rows: list[dict[str, Any]] = []
+    returns: dict[str, pd.Series] = {}
+    for window, (fee, delay), rule in product(windows, scenarios, ("naive_2leg", "upgraded_v2", "calibrated_edge")):
+        for name, held in holdings.items():
+            accounts = [logs[window, fee, delay, rule, asset] for asset in held]
+            account = pd.DataFrame(np.mean([log[flows].to_numpy() for log in accounts], axis=0), index=accounts[0].index, columns=flows)
+            net = account["net_pnl"]
+            inference = lo_sharpe_inference(daily_returns(net), periods_per_year=365.25, max_lag=10)
+            rows.append(
+                {
+                    "window": window,
+                    "fee_bps_per_leg": float(fee),
+                    "execution_delay_bars": int(delay),
+                    "rule": rule,
+                    "pair": name,
+                    "net_return_bps": float((np.prod(1.0 + net.to_numpy()) - 1.0) * 1e4),
+                    "max_drawdown_bps": max_drawdown_from_returns(net.to_numpy()) * 1e4,
+                    "sharpe_ann": inference["sharpe_ann"],
+                    "se_sharpe_ann": inference["se_sharpe_ann"],
+                    "t_stat_lo": inference["t_stat_lo"],
+                    "gross_pnl_bps": float(account["gross_pnl"].sum() * 1e4),
+                    "funding_pnl_bps": float(account["funding_pnl"].sum() * 1e4),
+                    "costs_bps": float(account["costs"].sum() * 1e4),
+                    "turnover": float(account["turnover"].sum()),
+                    "n_entries": sum(_count_entries(log["pos_exec"]) for log in accounts),
+                    "active_ratio": float(np.mean([(log["pos_held"] != 0.0).mean() for log in accounts])),
+                }
+            )
+            if (fee, delay) == tuple(scenarios[0]):
+                returns[f"{window}/{rule}/{name}"] = net
+    return {"summary": pd.DataFrame(rows), "returns": pd.DataFrame(returns)}
+
+
+def bootstrap_daily_net_return(
+    returns: pd.Series,
+    benchmark: pd.Series | None = None,
+    *,
+    block_days: int,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Stationary-bootstrap 95% interval for the total net return in bps, against a benchmark or cash."""
+    daily = daily_returns(returns)
+    other = daily_returns(benchmark) if benchmark is not None else pd.Series(0.0, index=daily.index)
+    delta = stationary_block_bootstrap_deltas(
+        daily, {"b": other}, periods_per_year=365.25, n_boot=n_boot, avg_block_len=block_days, seed=seed
+    )["b"]
+    return {
+        "delta_net_bps": delta["delta_cum_return"] * 1e4,
+        "ci_low_bps": delta["delta_cum_return_ci_low"] * 1e4,
+        "ci_high_bps": delta["delta_cum_return_ci_high"] * 1e4,
+    }

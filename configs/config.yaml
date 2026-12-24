@@ -22,7 +22,7 @@ decomposition:
   kalman_basis_q: 2.5e-9
   kalman_basis_r: 2.5e-8
   kalman_basis_adapt_z: 3.5
-  equilibrium_halflife_hours: 6.0
+  equilibrium_halflife_hours: 6.0 # diagnostic columns only, no rule trades on them
   vol_halflife_hours: 1.0
   sigma_floor: 1.0e-5
 
@@ -91,6 +91,15 @@ strategy:
   use_self_exciting_gate: false
   max_holding_hours: 120.0
 
+# Fixed-weight rule, chosen on March 2024 to February 2025
+calibrated_edge:
+  fx_weight: 0.5
+  basis_weight: 1.0
+  funding_weight: 2.0 # settlements of the latest funding differential
+  smooth_halflife_minutes: 30.0
+  entry_cost_multiple: 1.0
+  exit_edge_bps: -1.5
+
 backtest:
   track: 2leg_direct # 2leg_direct | 4leg_hedged_rv
   hedge_asset: ETH
@@ -118,6 +127,18 @@ walkforward:
 sensitivity:
   fee_bps_per_leg_grid: [0.0, 0.5, 1.0, 2.0, 4.0]
   latency_bars_grid: [0, 1, 2, 5]
+
+# Fixed rules on every pair, before and after the end of the development period
+holdout:
+  assets:
+    - BTC
+    - ETH
+    - SOL
+    - BNB
+  development_end: "2025-03-01"
+  fee_bps_per_leg_grid: [0.5, 1.0, 2.0, 4.0]
+  latency_bars_grid: [1, 2, 5]
+  bootstrap_block_days: [10, 30, 60]
 
 outputs:
   tables_dir: reports/tables
