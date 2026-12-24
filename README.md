@@ -8,7 +8,7 @@ The study compares a fixed-threshold trade, the same trade with a depeg circuit 
 
 - **On 21 later months, v2 loses.** All parameters were chosen on data up to February 2025. From March 2025 through November 2026, v2 with fixed parameters lost 369.9 bps on BTC while the baseline earned 21.9 bps. The version published before the corrections listed in [section 3.7](#37-twenty-one-later-months) lost 290.0 bps.
 - **A simpler rule holds up on four pairs, not on BTC.** Calibrated edge earned 106.6 bps on an equal-weight book of BTC, ETH, SOL and BNB over the same months. On BTC alone it earned 10.2 bps, less than the baseline, so it failed the test fixed in advance. About half of the book's gain came from October 10 to 31, 2025.
-- **Depeg risk.** During the March 2023 USDC depeg on Bybit spot, maximum drawdown was 1,381.7 bps for the baseline, 76.0 bps with the circuit breaker alone and 32.7 bps for v2. Even v2 lost 32.7 bps. This is one six-day episode, and its figures predate the corrections in section 3.7.
+- **Depeg risk.** During the March 2023 USDC depeg on Bybit spot, maximum drawdown was 1,381.7 bps for the baseline, 76.0 bps with the circuit breaker alone and 32.7 bps for v2. Even v2 lost 32.7 bps. This is one six-day episode.
 - **Fixed rules over 12 months.** On Binance USD-M perpetuals (March 2024 through February 2025, 105,120 five-minute bars), v2 returned −2.92 bps with a 58.01 bps drawdown. The baseline returned +20.49 bps with a 53.47 bps drawdown. The depeg gate never triggered on this panel.
 - **Walk-forward results.** With parameters selected on past data each month, v2 returned +54.38 bps over nine test months versus +32.38 bps for the baseline. The 95% bootstrap interval for the difference spans zero (−35.91 to +77.52 bps). v2's smaller tail losses come from holding smaller positions. They disappear when the baseline is scaled to the same average exposure.
 - **Fee assumptions.** The model takes fees as an input. It does not establish that a standalone account could obtain those rates. At 4 bps per leg per side, v2 took no trades. The [fee and delay scenarios](#35-fee-and-delay-scenarios) show how the set of trades changes.
@@ -118,9 +118,7 @@ All three windows use one-minute bars and a one-bar execution delay. Returns and
 | Binance, volatility shock (March 2024) | −2.97 | +3.94 | −27.31 | −13.06 |
 | Binance, yen carry unwind (August 2024) | −35.45 | −0.78 | −54.03 | −19.43 |
 
-The [paired bootstrap results](reports/tables/study_bootstrap_deltas.csv) put the improvement in maximum drawdown during the depeg at 1,349.0 bps (95% interval +401.2 to +1,981.4 bps). Resampling one episode cannot establish how the gate will perform in the next depeg.
-
-**The March 2023 rows predate the corrections in section 3.7.** Bybit refuses connections from the machine that recomputed the other tables, so its row here, its rows in the study tables, Figure 1 and panel C of Figure 3 come from the earlier code. On the committed five-minute fixture of the same episode, the old and corrected code give identical returns, drawdowns and trades for every variant. The commands in section 4 refresh the one-minute figures.
+The [paired bootstrap results](reports/tables/study_bootstrap_deltas.csv) put the improvement in maximum drawdown during the depeg at 1,349.0 bps (95% interval +125.9 to +2,468.7 bps). Resampling one episode cannot establish how the gate will perform in the next depeg.
 
 ### 3.4 Which controls matter?
 
