@@ -13,6 +13,7 @@ Implements:
 from __future__ import annotations
 
 import math
+from collections.abc import Iterator, Mapping
 
 import numpy as np
 import pandas as pd
@@ -150,9 +151,13 @@ def probabilistic_sharpe_ratio(
     *,
     sr_benchmark_bar: float = 0.0,
     max_lag: int | None = None,
+    inference: dict[str, float] | None = None,
 ) -> float:
-    """Probabilistic Sharpe Ratio PSR(SR*) = P(true SR > SR*) with Lo + Mertens SE."""
-    inf = lo_sharpe_inference(returns, periods_per_year=1.0, max_lag=max_lag)
+    """Probabilistic Sharpe Ratio PSR(SR*) = P(true SR > SR*) with Lo + Mertens SE.
+
+    ``inference`` is an optional lo_sharpe_inference result for the same returns and lag.
+    """
+    inf = inference or lo_sharpe_inference(returns, periods_per_year=1.0, max_lag=max_lag)
     se = inf["se_sharpe_bar"]
     if not math.isfinite(se) or se <= 1e-15:
         return 0.5
@@ -166,15 +171,17 @@ def deflated_sharpe_ratio(
     n_trials: int,
     trial_sr_std_bar: float | None = None,
     max_lag: int | None = None,
+    inference: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014) adjusting for M trials.
 
     Computes the expected maximum Sharpe under the zero-alpha null across
     ``n_trials`` independent strategy trials and evaluates PSR against that
-    haircut threshold.
+    haircut threshold. ``inference`` is an optional lo_sharpe_inference result
+    for the same returns and lag.
     """
     m = max(1, int(n_trials))
-    inf = lo_sharpe_inference(returns, periods_per_year=1.0, max_lag=max_lag)
+    inf = inference or lo_sharpe_inference(returns, periods_per_year=1.0, max_lag=max_lag)
     se_bar = inf["se_sharpe_bar"]
     if not math.isfinite(se_bar) or se_bar <= 1e-15:
         return {"dsr": 0.5, "sr0_haircut_bar": 0.0, "n_trials": float(m)}
@@ -195,15 +202,32 @@ def deflated_sharpe_ratio(
     }
 
 
+def _equity_curve(r: np.ndarray) -> np.ndarray:
+    """Compounded equity of finite returns, starting from 1."""
+    return np.cumprod(1.0 + np.clip(r, -0.999999, None))
+
+
+def _max_drawdown(equity: np.ndarray) -> float:
+    """Largest fall of an equity curve below its running peak, which starts at 1."""
+    peak = np.maximum.accumulate(np.concatenate([[1.0], equity]))[1:]
+    return float(np.min(equity / peak)) - 1.0
+
+
 def max_drawdown_from_returns(returns: np.ndarray) -> float:
     """Exact compounded percentage max drawdown in [-1, 0]."""
     r = _clean_returns(returns)
     if r.size == 0:
         return 0.0
-    eq = np.cumprod(1.0 + np.clip(r, -0.999999, None))
-    peak = np.maximum.accumulate(np.maximum(eq, 1.0))
-    dd = (eq / peak) - 1.0
-    return float(np.min(dd))
+    return _max_drawdown(_equity_curve(r))
+
+
+def _lower_tail_mean(r: np.ndarray, alpha: float) -> float:
+    """Mean of finite returns at or below their linearly interpolated alpha-quantile.
+
+    The quantile lies between two neighbouring order statistics, so the tail ends at the lower one.
+    """
+    k = int((r.size - 1) * alpha)
+    return float(np.mean(r[r <= np.partition(r, k)[k]]))
 
 
 def expected_shortfall(returns: np.ndarray, *, alpha: float = 0.05) -> float:
@@ -211,9 +235,38 @@ def expected_shortfall(returns: np.ndarray, *, alpha: float = 0.05) -> float:
     r = _clean_returns(returns)
     if r.size == 0:
         return 0.0
-    q = float(np.quantile(r, alpha))
-    tail = r[r <= q]
-    return float(np.mean(tail)) if tail.size > 0 else q
+    return _lower_tail_mean(r, alpha)
+
+
+def _stationary_bootstrap_paths(n: int, *, block_len: int, n_boot: int, seed: int) -> Iterator[np.ndarray]:
+    """Yield ``n_boot`` index paths of length n, made of wrapped blocks with geometric lengths."""
+    rng = np.random.default_rng(int(seed))
+    p_restart = 1.0 / float(max(block_len, 1))
+    n_blocks_est = max(16, math.ceil((n / max(block_len, 1)) * 2.5))
+    offsets = np.arange(n, dtype=np.int64)
+
+    for _ in range(n_boot):
+        lengths = rng.geometric(p_restart, size=n_blocks_est)
+        while int(np.sum(lengths)) < n:
+            lengths = np.concatenate([lengths, rng.geometric(p_restart, size=n_blocks_est)])
+        ends = np.cumsum(lengths)
+        cut = int(np.searchsorted(ends, n, side="left")) + 1
+        lengths = lengths[:cut]
+        starts = rng.integers(0, n, size=cut)
+
+        # Bar t of the path sits t - block_begin bars after its block's start, and wraps at n at most once
+        block_begin = ends[:cut] - lengths
+        path = np.repeat(starts - block_begin, lengths)[:n] + offsets
+        path[path >= n] -= n
+        yield path
+
+
+def _path_statistics(r: np.ndarray, ann: float) -> tuple[float, float, float, float]:
+    """Annualized Sharpe, final equity, max drawdown and ES95 of finite returns."""
+    std = float(np.std(r, ddof=1))
+    sharpe = (float(np.mean(r)) / std) * ann if std > 1e-15 else 0.0
+    equity = _equity_curve(r)
+    return sharpe, float(equity[-1]), _max_drawdown(equity), _lower_tail_mean(r, 0.05)
 
 
 def stationary_block_bootstrap_delta(
@@ -230,15 +283,36 @@ def stationary_block_bootstrap_delta(
     Preserves both serial autocorrelation (via geometric random block lengths)
     and contemporaneous cross-strategy correlation (via paired resampling).
     """
-    a = np.asarray(returns_a, dtype=np.float64)
-    b = np.asarray(returns_b, dtype=np.float64)
-    valid = np.isfinite(a) & np.isfinite(b)
-    a = a[valid]
-    b = b[valid]
-    n = a.size
+    return stationary_block_bootstrap_deltas(
+        returns_a,
+        {"b": returns_b},
+        periods_per_year=periods_per_year,
+        n_boot=n_boot,
+        avg_block_len=avg_block_len,
+        seed=seed,
+    )["b"]
+
+
+def stationary_block_bootstrap_deltas(
+    returns_a: pd.Series | np.ndarray,
+    benchmarks: Mapping[str, pd.Series | np.ndarray],
+    *,
+    periods_per_year: float,
+    n_boot: int = 1000,
+    avg_block_len: int | None = None,
+    seed: int = 42,
+) -> dict[str, dict[str, float]]:
+    """stationary_block_bootstrap_delta of A against several benchmarks on the same resampled paths.
+
+    Bars where any of the series is missing are dropped for all of them.
+    """
+    series = [np.asarray(r, dtype=np.float64) for r in (returns_a, *benchmarks.values())]
+    valid = np.logical_and.reduce([np.isfinite(r) for r in series])
+    series = [r[valid] for r in series]
+    n = series[0].size
 
     if n < 20:
-        return {
+        too_short = {
             "delta_sharpe_ann": 0.0,
             "delta_sharpe_ci_low": float("nan"),
             "delta_sharpe_ci_high": float("nan"),
@@ -253,67 +327,34 @@ def stationary_block_bootstrap_delta(
             "delta_es95_ci_low_bps": float("nan"),
             "delta_es95_ci_high_bps": float("nan"),
         }
+        return {name: dict(too_short) for name in benchmarks}
 
     block_len = int(avg_block_len) if avg_block_len is not None else max(6, round(n ** (1.0 / 3.0)))
-    p_restart = 1.0 / float(max(block_len, 1))
-    rng = np.random.default_rng(int(seed))
     ann = math.sqrt(max(periods_per_year, 1.0))
 
-    # Observed deltas
-    obs_sr = sample_sharpe(a, periods_per_year=periods_per_year) - sample_sharpe(b, periods_per_year=periods_per_year)
-    obs_cum = float(np.prod(1.0 + np.clip(a, -0.999999, None)) - np.prod(1.0 + np.clip(b, -0.999999, None)))
-    obs_mdd = max_drawdown_from_returns(a) - max_drawdown_from_returns(b)
-    obs_es = (expected_shortfall(a) - expected_shortfall(b)) * 1e4
+    observed = np.array([_path_statistics(r, ann) for r in series])
+    resampled = np.empty((n_boot, *observed.shape), dtype=np.float64)
+    for k, path in enumerate(_stationary_bootstrap_paths(n, block_len=block_len, n_boot=n_boot, seed=seed)):
+        for j, r in enumerate(series):
+            resampled[k, j] = _path_statistics(r[path], ann)
 
-    b_sr = np.empty(n_boot, dtype=np.float64)
-    b_cum = np.empty(n_boot, dtype=np.float64)
-    b_mdd = np.empty(n_boot, dtype=np.float64)
-    b_es = np.empty(n_boot, dtype=np.float64)
-
-    # Generate stationary block bootstrap samples using geometric block lengths
-    # Vectorized over blocks (orders of magnitude faster than per-bar Python loops).
-    for k in range(n_boot):
-        n_blocks_est = max(16, math.ceil((n / max(block_len, 1)) * 2.5))
-        lengths = rng.geometric(p_restart, size=n_blocks_est)
-        while int(np.sum(lengths)) < n:
-            lengths = np.concatenate([lengths, rng.geometric(p_restart, size=n_blocks_est)])
-        cum_len = np.cumsum(lengths)
-        cut = int(np.searchsorted(cum_len, n, side="left")) + 1
-        lengths = lengths[:cut]
-        starts = rng.integers(0, n, size=cut)
-
-        # Build wrapped index vector of length >= n and slice to n
-        total = int(np.sum(lengths))
-        offsets = np.arange(total, dtype=np.int64)
-        block_starts_pos = np.concatenate([[0], np.cumsum(lengths)[:-1]])
-        rep_starts = np.repeat(starts, lengths)
-        rep_base = np.repeat(block_starts_pos, lengths)
-        idx = ((rep_starts + (offsets - rep_base)) % n)[:n]
-
-        sa = a[idx]
-        sb = b[idx]
-
-        std_a = float(np.std(sa, ddof=1))
-        std_b = float(np.std(sb, ddof=1))
-        sr_a = (float(np.mean(sa)) / std_a) * ann if std_a > 1e-15 else 0.0
-        sr_b = (float(np.mean(sb)) / std_b) * ann if std_b > 1e-15 else 0.0
-        b_sr[k] = sr_a - sr_b
-        b_cum[k] = float(np.prod(1.0 + np.clip(sa, -0.999999, None)) - np.prod(1.0 + np.clip(sb, -0.999999, None)))
-        b_mdd[k] = max_drawdown_from_returns(sa) - max_drawdown_from_returns(sb)
-        b_es[k] = (expected_shortfall(sa) - expected_shortfall(sb)) * 1e4
-
-    return {
-        "delta_sharpe_ann": float(obs_sr),
-        "delta_sharpe_ci_low": float(np.quantile(b_sr, 0.025)),
-        "delta_sharpe_ci_high": float(np.quantile(b_sr, 0.975)),
-        "delta_sharpe_p_gt0": float(np.mean(b_sr > 0.0)),
-        "delta_cum_return": float(obs_cum),
-        "delta_cum_return_ci_low": float(np.quantile(b_cum, 0.025)),
-        "delta_cum_return_ci_high": float(np.quantile(b_cum, 0.975)),
-        "delta_max_dd": float(obs_mdd),
-        "delta_max_dd_ci_low": float(np.quantile(b_mdd, 0.025)),
-        "delta_max_dd_ci_high": float(np.quantile(b_mdd, 0.975)),
-        "delta_es95_bps": float(obs_es),
-        "delta_es95_ci_low_bps": float(np.quantile(b_es, 0.025)),
-        "delta_es95_ci_high_bps": float(np.quantile(b_es, 0.975)),
-    }
+    deltas: dict[str, dict[str, float]] = {}
+    for j, name in enumerate(benchmarks, start=1):
+        obs_sr, obs_cum, obs_mdd, obs_es = observed[0] - observed[j]
+        b_sr, b_cum, b_mdd, b_es = (resampled[:, 0] - resampled[:, j]).T
+        deltas[name] = {
+            "delta_sharpe_ann": float(obs_sr),
+            "delta_sharpe_ci_low": float(np.quantile(b_sr, 0.025)),
+            "delta_sharpe_ci_high": float(np.quantile(b_sr, 0.975)),
+            "delta_sharpe_p_gt0": float(np.mean(b_sr > 0.0)),
+            "delta_cum_return": float(obs_cum),
+            "delta_cum_return_ci_low": float(np.quantile(b_cum, 0.025)),
+            "delta_cum_return_ci_high": float(np.quantile(b_cum, 0.975)),
+            "delta_max_dd": float(obs_mdd),
+            "delta_max_dd_ci_low": float(np.quantile(b_mdd, 0.025)),
+            "delta_max_dd_ci_high": float(np.quantile(b_mdd, 0.975)),
+            "delta_es95_bps": float(obs_es * 1e4),
+            "delta_es95_ci_low_bps": float(np.quantile(b_es * 1e4, 0.025)),
+            "delta_es95_ci_high_bps": float(np.quantile(b_es * 1e4, 0.975)),
+        }
+    return deltas

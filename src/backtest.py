@@ -156,23 +156,24 @@ def compute_funding_differential(
     if ta_col not in funding.columns or tb_col not in funding.columns:
         return zero.rename("funding_settlement_unit"), zero.rename("funding_diff_8h_latest")
 
+    ha_col = f"{cfg.hedge_asset.upper()}{cfg.quote_a.upper()}_funding"
+    hb_col = f"{cfg.hedge_asset.upper()}{cfg.quote_b.upper()}_funding"
+    hedged = str(cfg.track).strip().lower() == "4leg_hedged_rv" and {ha_col, hb_col} <= set(funding.columns)
+
     # Align settlement timestamps onto price index (exact timestamp match, zero elsewhere).
     # Each leg settles on its own schedule, so a missing rate on one leg never cancels the other.
-    f_ta = pd.to_numeric(funding[ta_col], errors="coerce").reindex(index)
-    f_tb = pd.to_numeric(funding[tb_col], errors="coerce").reindex(index)
-    diff_settlement = f_ta.fillna(0.0) - f_tb.fillna(0.0)
+    legs = [ta_col, tb_col, ha_col, hb_col] if hedged else [ta_col, tb_col]
+    rates = funding[list(dict.fromkeys(legs))].apply(pd.to_numeric, errors="coerce").reindex(index)
+    settled = rates.fillna(0.0)
+    diff_settlement = settled[ta_col] - settled[tb_col]
     # Strictly causal latest realized 8h funding diff (available after settlement)
-    diff_latest = (f_ta.ffill() - f_tb.ffill()).fillna(0.0)
+    known = rates.ffill()
+    diff_latest = (known[ta_col] - known[tb_col]).fillna(0.0)
 
-    if str(cfg.track).strip().lower() == "4leg_hedged_rv":
-        ha_col = f"{cfg.hedge_asset.upper()}{cfg.quote_a.upper()}_funding"
-        hb_col = f"{cfg.hedge_asset.upper()}{cfg.quote_b.upper()}_funding"
-        if ha_col in funding.columns and hb_col in funding.columns:
-            f_ha = pd.to_numeric(funding[ha_col], errors="coerce").reindex(index)
-            f_hb = pd.to_numeric(funding[hb_col], errors="coerce").reindex(index)
-            w = float(cfg.hedge_weight)
-            diff_settlement = diff_settlement - w * (f_ha.fillna(0.0) - f_hb.fillna(0.0))
-            diff_latest = diff_latest - w * (f_ha.ffill() - f_hb.ffill()).fillna(0.0)
+    if hedged:
+        w = float(cfg.hedge_weight)
+        diff_settlement = diff_settlement - w * (settled[ha_col] - settled[hb_col])
+        diff_latest = diff_latest - w * (known[ha_col] - known[hb_col]).fillna(0.0)
 
     return (
         diff_settlement.rename("funding_settlement_unit"),
@@ -221,15 +222,15 @@ def extract_completed_trades(
     costs: pd.Series,
 ) -> pd.DataFrame:
     """Segment executed position series into discrete completed trades (entry cost -> exit cost)."""
-    p = pos_exec.to_numpy(dtype=np.float64)
-    pnl = net_pnl.to_numpy(dtype=np.float64)
-    gpnl = gross_pnl.to_numpy(dtype=np.float64)
-    fpnl = funding_pnl.to_numpy(dtype=np.float64)
-    cst = costs.to_numpy(dtype=np.float64)
+    bars = zip(
+        *(ser.to_numpy(dtype=np.float64).tolist() for ser in (pos_exec, net_pnl, gross_pnl, funding_pnl, costs)),
+        strict=True,
+    )
     idx = pos_exec.index
-    n = p.size
+    n = len(idx)
 
-    trades: list[dict[str, Any]] = []
+    columns = ["entry_time", "exit_time", "side", "holding_bars", "peak_size", "gross_pnl", "funding_pnl", "costs", "net_pnl"]
+    trades: list[tuple[Any, ...]] = []
     in_trade = False
     start_i = 0
     side = 0.0
@@ -238,11 +239,10 @@ def extract_completed_trades(
     t_fund = 0.0
     t_cost = 0.0
     max_abs_pos = 0.0
+    prev = 0.0
 
-    for t in range(n):
-        prev = p[t - 1] if t > 0 else 0.0
-        curr = p[t]
-        curr_sign = float(np.sign(curr))
+    for t, (curr, pnl_t, gpnl_t, fpnl_t, cost_t) in enumerate(bars):
+        curr_sign = 1.0 if curr > 0.0 else (-1.0 if curr < 0.0 else curr)
 
         if not in_trade:
             if curr != 0.0:
@@ -250,62 +250,40 @@ def extract_completed_trades(
                 start_i = t
                 side = curr_sign
                 # Entry bar t carries the entry transaction cost (gross_pnl[t] == 0)
-                t_net = pnl[t]
-                t_gross = gpnl[t]
-                t_fund = fpnl[t]
-                t_cost = cst[t]
+                t_net = pnl_t
+                t_gross = gpnl_t
+                t_fund = fpnl_t
+                t_cost = cost_t
                 max_abs_pos = abs(curr)
         else:
             if curr_sign == side:
-                t_net += pnl[t]
-                t_gross += gpnl[t]
-                t_fund += fpnl[t]
-                t_cost += cst[t]
+                t_net += pnl_t
+                t_gross += gpnl_t
+                t_fund += fpnl_t
+                t_cost += cost_t
                 max_abs_pos = max(max_abs_pos, abs(curr))
             elif curr == 0.0:
                 # Exit bar t carries final bar return + exit transaction cost
-                t_net += pnl[t]
-                t_gross += gpnl[t]
-                t_fund += fpnl[t]
-                t_cost += cst[t]
-                trades.append(
-                    {
-                        "entry_time": idx[start_i],
-                        "exit_time": idx[t],
-                        "side": "ShortPremium" if side > 0 else "LongPremium",
-                        "holding_bars": int(t - start_i),
-                        "peak_size": float(max_abs_pos),
-                        "gross_pnl": float(t_gross),
-                        "funding_pnl": float(t_fund),
-                        "costs": float(t_cost),
-                        "net_pnl": float(t_net),
-                    }
-                )
+                t_net += pnl_t
+                t_gross += gpnl_t
+                t_fund += fpnl_t
+                t_cost += cost_t
+                side_name = "ShortPremium" if side > 0 else "LongPremium"
+                trades.append((start_i, t, side_name, t - start_i, max_abs_pos, t_gross, t_fund, t_cost, t_net))
                 in_trade = False
             else:
                 # Direct flip: split exit/entry bar cost proportionally by leg turnover
                 exit_turn = abs(prev)
                 entry_turn = abs(curr)
                 tot_turn = max(exit_turn + entry_turn, 1e-12)
-                exit_cost = cst[t] * (exit_turn / tot_turn)
-                entry_cost = cst[t] * (entry_turn / tot_turn)
-                t_gross += gpnl[t]
-                t_fund += fpnl[t]
+                exit_cost = cost_t * (exit_turn / tot_turn)
+                entry_cost = cost_t * (entry_turn / tot_turn)
+                t_gross += gpnl_t
+                t_fund += fpnl_t
                 t_cost += exit_cost
-                t_net += gpnl[t] + fpnl[t] - exit_cost
-                trades.append(
-                    {
-                        "entry_time": idx[start_i],
-                        "exit_time": idx[t],
-                        "side": "ShortPremium" if side > 0 else "LongPremium",
-                        "holding_bars": int(t - start_i),
-                        "peak_size": float(max_abs_pos),
-                        "gross_pnl": float(t_gross),
-                        "funding_pnl": float(t_fund),
-                        "costs": float(t_cost),
-                        "net_pnl": float(t_net),
-                    }
-                )
+                t_net += gpnl_t + fpnl_t - exit_cost
+                side_name = "ShortPremium" if side > 0 else "LongPremium"
+                trades.append((start_i, t, side_name, t - start_i, max_abs_pos, t_gross, t_fund, t_cost, t_net))
                 # Start opposite-side trade at bar t
                 start_i = t
                 side = curr_sign
@@ -314,26 +292,22 @@ def extract_completed_trades(
                 t_cost = entry_cost
                 t_net = -entry_cost
                 max_abs_pos = abs(curr)
+        prev = curr
 
     if in_trade and n > 0:
-        trades.append(
-            {
-                "entry_time": idx[start_i],
-                "exit_time": idx[-1],
-                "side": "ShortPremium" if side > 0 else "LongPremium",
-                "holding_bars": int(max(1, (n - 1) - start_i)),
-                "peak_size": float(max_abs_pos),
-                "gross_pnl": float(t_gross),
-                "funding_pnl": float(t_fund),
-                "costs": float(t_cost),
-                "net_pnl": float(t_net),
-            }
-        )
+        side_name = "ShortPremium" if side > 0 else "LongPremium"
+        holding_bars = max(1, (n - 1) - start_i)
+        trades.append((start_i, n - 1, side_name, holding_bars, max_abs_pos, t_gross, t_fund, t_cost, t_net))
 
-    return pd.DataFrame(trades)
+    if not trades:
+        return pd.DataFrame()
+    ledger = pd.DataFrame(trades, columns=columns)
+    for col in ("entry_time", "exit_time"):
+        ledger[col] = idx[ledger[col].to_numpy()]
+    return ledger
 
 
-def run_tradeable_backtest(
+def build_trade_log(
     prices: pd.DataFrame,
     target_position: pd.Series,
     *,
@@ -344,25 +318,14 @@ def run_tradeable_backtest(
     one_way_cost_bps: pd.Series | None = None,
     action: pd.Series | None = None,
     bar_freq: str | None = None,
-    n_trials_dsr: int = 1,
-) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
-    """Run exact tradeable USD-numeraire backtest and compute institutional metrics.
-
-    Returns
-    -------
-    trade_log : per-bar DataFrame with position, gross_pnl, funding_pnl, costs, net_pnl, equity, drawdown
-    trades_df : completed discrete trade ledger
-    metrics   : dictionary of performance, risk, turnover, and Lo/DSR statistical metrics
-    """
+) -> pd.DataFrame:
+    """Run the exact per-bar USD-numeraire account of run_tradeable_backtest, without its metrics."""
     cfg = cfg or BacktestConfig()
     track = str(cfg.track).strip().lower()
     if track not in VALID_TRACKS:
         raise ValueError(f"Unsupported track={cfg.track!r}. Expected one of {sorted(VALID_TRACKS)}.")
 
     idx = prices.index
-    bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
-    freq_str = bar_freq or f"{round(bar_minutes)}min"
-    ppy = periods_per_year_from_freq(freq_str)
 
     # Execution latency delay: signal at t executes at t + d close, or at the first later bar
     # where every leg trades. Until then the account keeps the position it already has.
@@ -396,6 +359,7 @@ def run_tradeable_backtest(
         fund_unit, _ = compute_funding_differential(idx, funding, cfg)
         funding_pnl = (pos_held * fund_unit).rename("funding_pnl")
     elif cfg.spot_short_borrow_apr > 0.0:
+        freq_str = bar_freq or f"{round(infer_bar_minutes(idx))}min"
         borrow_bar_bps = spot_borrow_cost_per_bar_bps(cfg.spot_short_borrow_apr, freq_str)
         n_short_legs = 1.0 + (abs(float(cfg.hedge_weight)) if track == "4leg_hedged_rv" else 0.0)
         funding_pnl = (-pos_held.abs() * n_short_legs * borrow_bar_bps * 1e-4).rename("funding_pnl")
@@ -438,6 +402,49 @@ def run_tradeable_backtest(
     trade_log.index.name = "timestamp_utc"
     if action is not None:
         trade_log["action"] = action.reindex(idx).astype("object")
+    return trade_log
+
+
+def run_tradeable_backtest(
+    prices: pd.DataFrame,
+    target_position: pd.Series,
+    *,
+    usdc_usdt_rate: pd.Series,
+    cfg: BacktestConfig | None = None,
+    funding: pd.DataFrame | None = None,
+    liquidity: pd.DataFrame | None = None,
+    one_way_cost_bps: pd.Series | None = None,
+    action: pd.Series | None = None,
+    bar_freq: str | None = None,
+    n_trials_dsr: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
+    """Run exact tradeable USD-numeraire backtest and compute institutional metrics.
+
+    Returns
+    -------
+    trade_log : per-bar DataFrame with position, gross_pnl, funding_pnl, costs, net_pnl, equity, drawdown
+    trades_df : completed discrete trade ledger
+    metrics   : dictionary of performance, risk, turnover, and Lo/DSR statistical metrics
+    """
+    cfg = cfg or BacktestConfig()
+    trade_log = build_trade_log(
+        prices,
+        target_position,
+        usdc_usdt_rate=usdc_usdt_rate,
+        cfg=cfg,
+        funding=funding,
+        liquidity=liquidity,
+        one_way_cost_bps=one_way_cost_bps,
+        action=action,
+        bar_freq=bar_freq,
+    )
+    idx = prices.index
+    ppy = periods_per_year_from_freq(bar_freq or f"{round(infer_bar_minutes(idx))}min")
+
+    pos_exec, pos_held, turnover = trade_log["pos_exec"], trade_log["pos_held"], trade_log["turnover"]
+    gross_pnl, funding_pnl, costs = trade_log["gross_pnl"], trade_log["funding_pnl"], trade_log["costs"]
+    net_pnl, equity, drawdown = trade_log["net_pnl"], trade_log["equity"], trade_log["drawdown"]
+    c1_bps = trade_log["one_way_cost_bps"]
 
     trades_df = extract_completed_trades(pos_exec, net_pnl, gross_pnl, funding_pnl, costs)
 
@@ -448,8 +455,8 @@ def run_tradeable_backtest(
 
     # Full-series Lo (2002) Sharpe & DSR inference
     lo_full = lo_sharpe_inference(net_pnl, periods_per_year=ppy)
-    psr_full = probabilistic_sharpe_ratio(net_pnl)
-    dsr_info = deflated_sharpe_ratio(net_pnl, n_trials=n_trials_dsr)
+    psr_full = probabilistic_sharpe_ratio(net_pnl, inference=lo_full)
+    dsr_info = deflated_sharpe_ratio(net_pnl, n_trials=n_trials_dsr, inference=lo_full)
 
     # Active-bar Sharpe with mathematically exact sqrt(active_ratio * ppy) scaling
     if net_active.size >= 2 and float(net_active.std(ddof=1)) > 1e-15:
@@ -500,8 +507,8 @@ def run_tradeable_backtest(
     mean_cost_bps = float(c1_bps.loc[traded_mask].mean()) if bool(traded_mask.any()) else float(c1_bps.mean())
 
     metrics = {
-        "track": track,
-        "execution_delay_bars": int(delay),
+        "track": str(cfg.track).strip().lower(),
+        "execution_delay_bars": max(0, int(cfg.execution_delay_bars)),
         "n_bars": len(net_pnl),
         "horizon_days": horizon_days,
         "cum_return": cum_return,
