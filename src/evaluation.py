@@ -404,7 +404,7 @@ def _build_monthly_walkforward_folds(
     *,
     min_train_months: int = 3,
     embargo_hours: float = 24.0,
-) -> list[dict[str, pd.Timestamp | int | str]]:
+) -> list[dict[str, Any]]:
     """Construct expanding monthly folds with a strict purge/embargo gap before each OOS test month."""
     if index.empty:
         return []
@@ -414,7 +414,7 @@ def _build_monthly_walkforward_folds(
         return []
 
     embargo_td = pd.Timedelta(hours=max(0.0, float(embargo_hours)))
-    folds: list[dict[str, pd.Timestamp | int | str]] = []
+    folds: list[dict[str, Any]] = []
     for k in range(min_tr, len(months)):
         test_period = months[k]
         test_start = pd.Timestamp(test_period.start_time, tz="UTC")

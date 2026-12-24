@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -121,7 +122,7 @@ def test_purged_walkforward_embargo_separation_and_zero_oos_leakage() -> None:
         "rebalance_deadband": [0.25],
         "markov_enter_prob": [0.80],
     }
-    wf_kwargs = {
+    wf_kwargs: dict[str, Any] = {
         "decomp_cfg": DecompositionConfig(proxy_assets=("ETH", "SOL")),
         "regime_cfg": RegimeConfig(enable_ingarch=False, enable_hawkes=False),
         "strategy_cfg": StrategyConfig(),

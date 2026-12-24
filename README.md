@@ -232,7 +232,7 @@ python3 -m src.plots --tables-dir reports/tables --output-dir reports/figures
 │   ├── pipeline.py                       # End-to-end single-dataset & full-study CLI
 │   └── plots.py                          # Publication figure generator CLI
 ├── tests/                                # Modular invariant-driven pytest suite (0 skips)
-├── .github/workflows/tests.yml           # Python 3.11/3.12 CI workflow
+├── .github/workflows/tests.yml           # Lint, types and tests on Python 3.10-3.12, with the oldest supported packages on 3.10
 ├── pyproject.toml
 └── requirements.txt
 ```

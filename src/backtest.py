@@ -200,8 +200,10 @@ def _pair_usd_return(
     pa = _leg_close(prices, asset, quote_a)
     pb = _leg_close(prices, asset, quote_b)
     priced = pa.notna() & pb.notna()
-    ra = pa.where(priced).ffill().pct_change(fill_method=None)
-    rb = pb.where(priced).ffill().pct_change(fill_method=None)
+    mark_a = pa.where(priced).ffill()
+    mark_b = pb.where(priced).ffill()
+    ra = mark_a / mark_a.shift(1) - 1.0
+    rb = mark_b / mark_b.shift(1) - 1.0
     fx_ratio = _fx_ratio(fx_rate.where(priced).ffill())
     return (-ra * fx_ratio + rb).fillna(0.0)
 
@@ -343,7 +345,7 @@ def run_tradeable_backtest(
     action: pd.Series | None = None,
     bar_freq: str | None = None,
     n_trials_dsr: int = 1,
-) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, float]]:
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Run exact tradeable USD-numeraire backtest and compute institutional metrics.
 
     Returns
