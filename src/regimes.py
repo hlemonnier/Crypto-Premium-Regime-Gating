@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
+from scipy.signal import lfilter
 
 from src.decomposition import infer_bar_minutes
 
@@ -141,10 +142,8 @@ def detect_depeg_gate(
     consec_recover = 0
     in_depeg = False
 
-    for t in range(n):
-        dev = fx_dev_bps[t]
-        oc = bool(onchain_arr[t])
-        finite = np.isfinite(dev)
+    for t, (dev, oc) in enumerate(zip(fx_dev_bps.tolist(), onchain_arr.tolist(), strict=True)):
+        finite = math.isfinite(dev)
 
         if finite and dev >= delta_bps:
             consec_breach += 1
@@ -193,26 +192,28 @@ def detect_depeg_gate(
 
 def _causal_cusum(z_values: np.ndarray, *, k_var: float, k_mean: float) -> tuple[np.ndarray, np.ndarray]:
     """Two-sided mean-shift CUSUM and upper variance-shift CUSUM on standardized z_t."""
-    n = z_values.shape[0]
-    c_var = np.zeros(n, dtype=np.float64)
-    c_mean = np.zeros(n, dtype=np.float64)
+    c_var: list[float] = []
+    c_mean: list[float] = []
     s_pos = 0.0
     s_neg = 0.0
     s_var = 0.0
 
-    for t in range(n):
-        zt = z_values[t]
-        if not np.isfinite(zt):
-            c_var[t] = s_var
-            c_mean[t] = max(s_pos, s_neg)
-            continue
-        zc = float(np.clip(zt, -5.0, 5.0))
-        s_var = max(0.0, s_var + (zc * zc - 1.0) - k_var)
-        s_pos = max(0.0, s_pos + zc - k_mean)
-        s_neg = max(0.0, s_neg - zc - k_mean)
-        c_var[t] = s_var
-        c_mean[t] = max(s_pos, s_neg)
-    return c_var, c_mean
+    observed = np.isfinite(z_values).tolist()
+    for zc, seen in zip(np.clip(z_values, -5.0, 5.0).tolist(), observed, strict=True):
+        if seen:
+            s_var = max(0.0, s_var + (zc * zc - 1.0) - k_var)
+            s_pos = max(0.0, s_pos + zc - k_mean)
+            s_neg = max(0.0, s_neg - zc - k_mean)
+        c_var.append(s_var)
+        c_mean.append(max(s_pos, s_neg))
+    return np.array(c_var, dtype=np.float64), np.array(c_mean, dtype=np.float64)
+
+
+def _gaussian_loglik(z: np.ndarray, variance: float) -> np.ndarray:
+    """Log density of N(0, variance) at z clipped to [-6, 6], and 0 where z is missing."""
+    zc = np.clip(z, -6.0, 6.0)
+    log_norm = -0.5 * math.log(2.0 * math.pi * variance)
+    return np.where(np.isfinite(z), log_norm - 0.5 * (zc * zc) / variance, 0.0)
 
 
 def _online_markov_stress_filter(
@@ -228,7 +229,6 @@ def _online_markov_stress_filter(
     State 0 (calm):   z ~ N(0, 1)
     State 1 (stress): z ~ N(0, stress_vol_mult^2)
     """
-    n = z_basis.shape[0]
     p00_c = float(np.clip(p00, 0.5, 0.9999))
     p11_c = float(np.clip(p11, 0.5, 0.9999))
     p01 = 1.0 - p00_c
@@ -239,27 +239,14 @@ def _online_markov_stress_filter(
     pi0 = 1.0 - pi1
 
     s1_sq = max(float(stress_vol_mult), 1.2) ** 2
-    log_norm_0 = -0.5 * math.log(2.0 * math.pi)
-    log_norm_1 = -0.5 * math.log(2.0 * math.pi * s1_sq)
+    ll_calm = _gaussian_loglik(z_basis, 1.0) + _gaussian_loglik(z_fx, 1.0)
+    ll_stress = _gaussian_loglik(z_basis, s1_sq) + _gaussian_loglik(z_fx, s1_sq)
 
-    out = np.zeros(n, dtype=np.float64)
-    for t in range(n):
+    out: list[float] = []
+    for ll0, ll1 in zip(ll_calm.tolist(), ll_stress.tolist(), strict=True):
         # Prediction step
         pred0 = pi0 * p00_c + pi1 * p10
         pred1 = pi0 * p01 + pi1 * p11_c
-
-        ll0 = 0.0
-        ll1 = 0.0
-        zb = z_basis[t]
-        if np.isfinite(zb):
-            zbc = float(np.clip(zb, -6.0, 6.0))
-            ll0 += log_norm_0 - 0.5 * (zbc * zbc)
-            ll1 += log_norm_1 - 0.5 * (zbc * zbc) / s1_sq
-        zf = z_fx[t]
-        if np.isfinite(zf):
-            zfc = float(np.clip(zf, -6.0, 6.0))
-            ll0 += log_norm_0 - 0.5 * (zfc * zfc)
-            ll1 += log_norm_1 - 0.5 * (zfc * zfc) / s1_sq
 
         # Log-sum-exp stabilized Bayes update
         a0 = math.log(max(pred0, 1e-15)) + ll0
@@ -270,9 +257,9 @@ def _online_markov_stress_filter(
         denom = w0 + w1
         pi0 = w0 / denom
         pi1 = w1 / denom
-        out[t] = pi1
+        out.append(pi1)
 
-    return out
+    return np.array(out, dtype=np.float64)
 
 
 # ---------------------------------------------------------------------------
@@ -296,14 +283,14 @@ def _hawkes_nll_and_grad(
     if event_times.size == 0 or horizon <= 0.0:
         return 1e12, np.zeros(3, dtype=np.float64)
 
-    t0 = float(np.clip(theta[0], -18.0, 6.0))
-    t1 = float(np.clip(theta[1], -8.0, 3.0))
-    t2 = float(np.clip(theta[2], -12.0, 12.0))
+    t0 = min(max(float(theta[0]), -18.0), 6.0)
+    t1 = min(max(float(theta[1]), -8.0), 3.0)
+    t2 = min(max(float(theta[2]), -12.0), 12.0)
 
     mu = math.exp(t0)
     beta = math.exp(t1)
     sig = 1.0 / (1.0 + math.exp(-t2))
-    n_max = 1.0 - float(np.clip(stability_epsilon, 1e-4, 0.5))
+    n_max = 1.0 - min(max(float(stability_epsilon), 1e-4), 0.5)
     n_branch = n_max * sig
     alpha = n_branch * beta
 
@@ -316,10 +303,9 @@ def _hawkes_nll_and_grad(
 
     a_sum = 0.0
     b_sum = 0.0
-    prev_t = event_times[0]
+    prev_t = 0.0
 
-    for idx in range(event_times.size):
-        ti = float(event_times[idx])
+    for idx, ti in enumerate(event_times.tolist()):
         if idx > 0:
             dt = ti - prev_t
             e_dt = math.exp(-beta * dt)
@@ -441,33 +427,35 @@ def estimate_hawkes_causal(
     refit_bars = max(1, round((refit_hours * 60.0) / max(bar_minutes, 1e-6)))
     min_ev = max(3, int(min_events))
 
-    n_t = np.full(n, np.nan, dtype=np.float64)
-    lam_t = np.full(n, np.nan, dtype=np.float64)
-    mu_t = np.full(n, np.nan, dtype=np.float64)
-    alpha_t = np.full(n, np.nan, dtype=np.float64)
-    beta_t = np.full(n, np.nan, dtype=np.float64)
-    fit_ok = np.zeros(n, dtype=bool)
+    n_t = [math.nan] * n
+    lam_t = [math.nan] * n
+    mu_t = [math.nan] * n
+    alpha_t = [math.nan] * n
+    beta_t = [math.nan] * n
+    fit_ok = [False] * n
 
     event_positions = np.flatnonzero(ev).astype(np.float64)
     params: HawkesBarParams | None = None
     last_attempt = -refit_bars
     last_fit_ok = False
     excitation = 0.0
+    decay = 0.0
+    branching = math.nan
 
-    for t in range(n):
+    for t, event_t in enumerate(ev.tolist()):
         # Strictly predictable intensity lambda(t^-) uses events < t BEFORE updating with ev[t]
         if params is not None:
-            excitation *= math.exp(-params.beta)
+            excitation *= decay
             lam_t[t] = params.mu + params.alpha * excitation
-            n_t[t] = params.branching_ratio
+            n_t[t] = branching
             mu_t[t] = params.mu
             alpha_t[t] = params.alpha
             beta_t[t] = params.beta
             fit_ok[t] = last_fit_ok
 
-        # Update excitation state after bar t is observed
-        if ev[t] and params is not None:
-            excitation += 1.0
+            # Update excitation state after bar t is observed
+            if event_t:
+                excitation += 1.0
 
         # Scheduled causal refit using events up to and including bar t
         if t >= warmup_bars and (t - last_attempt) >= refit_bars:
@@ -486,6 +474,8 @@ def estimate_hawkes_causal(
                 if fitted is not None:
                     params = fitted
                     last_fit_ok = True
+                    decay = math.exp(-params.beta)
+                    branching = params.branching_ratio
                     # Recompute exact excitation state under new beta from events <= t
                     dt = float(t) - event_positions[left:right]
                     excitation = float(np.sum(np.exp(-params.beta * dt)))
@@ -496,12 +486,12 @@ def estimate_hawkes_causal(
 
     return pd.DataFrame(
         {
-            "hawkes_n": n_t,
-            "hawkes_lambda": lam_t,
-            "hawkes_mu": mu_t,
-            "hawkes_alpha": alpha_t,
-            "hawkes_beta": beta_t,
-            "hawkes_fit_ok": fit_ok,
+            "hawkes_n": np.array(n_t, dtype=np.float64),
+            "hawkes_lambda": np.array(lam_t, dtype=np.float64),
+            "hawkes_mu": np.array(mu_t, dtype=np.float64),
+            "hawkes_alpha": np.array(alpha_t, dtype=np.float64),
+            "hawkes_beta": np.array(beta_t, dtype=np.float64),
+            "hawkes_fit_ok": np.array(fit_ok, dtype=bool),
         },
         index=events.index,
     )
@@ -526,9 +516,9 @@ def _ingarch_nll_and_grad(theta: np.ndarray, y: np.ndarray) -> tuple[float, np.n
     if n < 5:
         return 1e12, np.zeros(3, dtype=np.float64)
 
-    t0 = float(np.clip(theta[0], -14.0, 2.0))
-    t1 = float(np.clip(theta[1], -10.0, 10.0))
-    t2 = float(np.clip(theta[2], -10.0, 10.0))
+    t0 = min(max(float(theta[0]), -14.0), 2.0)
+    t1 = min(max(float(theta[1]), -10.0), 10.0)
+    t2 = min(max(float(theta[2]), -10.0), 10.0)
 
     omega = math.exp(t0)
     s1 = 1.0 / (1.0 + math.exp(-t1))
@@ -538,38 +528,30 @@ def _ingarch_nll_and_grad(theta: np.ndarray, y: np.ndarray) -> tuple[float, np.n
     beta = p_sum * (1.0 - s2)
 
     # Initialize lambda_0 at unconditional mean omega / (1 - p_sum)
-    lam = max(omega / max(1.0 - p_sum, 1e-4), 1e-8)
-    dlam_domega = 1.0 / max(1.0 - p_sum, 1e-4)
-    dlam_dalpha = lam / max(1.0 - p_sum, 1e-4)
-    dlam_dbeta = lam / max(1.0 - p_sum, 1e-4)
+    denom = max(1.0 - p_sum, 1e-4)
+    lam_0 = max(omega / denom, 1e-8)
+    y_prev = y[:-1]
+    y_curr = y[1:]
 
-    nll = 0.0
-    g_omega = 0.0
-    g_alpha = 0.0
-    g_beta = 0.0
+    # lambda_t and its derivatives all follow s_t = x_t + beta * s_{t-1}, a first-order linear filter
+    b_coef, a_coef = [1.0], [1.0, -beta]
+    lam, _ = lfilter(b_coef, a_coef, omega + alpha * y_prev, zi=[beta * lam_0])
+    if not np.all((lam > 1e-12) & np.isfinite(lam)):
+        return 1e12, np.zeros(3, dtype=np.float64)
+    lam_prev = np.concatenate([[lam_0], lam[:-1]])
+    dlam_input = np.stack([np.ones(n - 1), y_prev, lam_prev])
+    dlam_0 = np.array([[1.0], [lam_0], [lam_0]]) / denom
+    dlam, _ = lfilter(b_coef, a_coef, dlam_input, zi=beta * dlam_0)  # rows: d omega, d alpha, d beta
 
-    for t in range(1, n):
-        yt_prev = float(y[t - 1])
-        lam_next = omega + alpha * yt_prev + beta * lam
-        if lam_next <= 1e-12 or not math.isfinite(lam_next):
-            return 1e12, np.zeros(3, dtype=np.float64)
-
-        d_o = 1.0 + beta * dlam_domega
-        d_a = yt_prev + beta * dlam_dalpha
-        d_b = lam + beta * dlam_dbeta
-
-        lam = lam_next
-        dlam_domega = d_o
-        dlam_dalpha = d_a
-        dlam_dbeta = d_b
-
-        yt = float(y[t])
-        # Poisson QML NLL: lam - y * log(lam) (consistent for binary/count arrivals)
-        nll += lam - yt * math.log(lam)
-        d_nll_dlam = 1.0 - (yt / lam)
-        g_omega += d_nll_dlam * dlam_domega
-        g_alpha += d_nll_dlam * dlam_dalpha
-        g_beta += d_nll_dlam * dlam_dbeta
+    # Poisson QML NLL: lam - y * log(lam) (consistent for binary/count arrivals). The log term is zero
+    # without an event. math.log and cumsum round exactly like a bar-by-bar sum, which matters because
+    # a different rounding would send the optimizer down another path.
+    nll_t = lam.copy()
+    events = np.flatnonzero(y_curr)
+    nll_t[events] -= y_curr[events] * [math.log(v) for v in lam[events].tolist()]
+    nll = float(np.cumsum(nll_t)[-1])
+    d_nll_dlam = 1.0 - y_curr / lam
+    g_omega, g_alpha, g_beta = np.cumsum(d_nll_dlam * dlam, axis=1)[:, -1].tolist()
 
     # Chain rule to (t0, t1, t2)
     dp_dt1 = p_sum * (1.0 - s1)
@@ -631,22 +613,24 @@ def estimate_ingarch_causal(
     refit_bars = max(1, round((refit_hours * 60.0) / max(bar_minutes, 1e-6)))
     min_ev = max(3, int(min_events))
 
-    n_t = np.full(n, np.nan, dtype=np.float64)
-    lam_t = np.full(n, np.nan, dtype=np.float64)
-    fit_ok = np.zeros(n, dtype=bool)
+    n_t = [math.nan] * n
+    lam_t = [math.nan] * n
+    fit_ok = [False] * n
 
     params: IngarchParams | None = None
     last_attempt = -refit_bars
     last_fit_ok = False
     lam_curr = 0.0
+    branching = math.nan
+    y_prev = 0.0
 
-    for t in range(n):
+    for t, y_t in enumerate(y.tolist()):
         if params is not None:
-            if t > 0:
-                lam_curr = params.omega + params.alpha * y[t - 1] + params.beta * lam_curr
+            lam_curr = params.omega + params.alpha * y_prev + params.beta * lam_curr
             lam_t[t] = lam_curr
-            n_t[t] = params.branching_ratio
+            n_t[t] = branching
             fit_ok[t] = last_fit_ok
+        y_prev = y_t
 
         if t >= window_bars and (t - last_attempt) >= refit_bars:
             last_attempt = t
@@ -656,11 +640,12 @@ def estimate_ingarch_causal(
                 if fitted is not None:
                     params = fitted
                     last_fit_ok = True
+                    branching = params.branching_ratio
                     # Warm-start lambda recursion across the trailing window up to t
                     p_sum = min(params.alpha + params.beta, 0.98)
                     lam_curr = max(params.omega / max(1.0 - p_sum, 1e-4), 1e-6)
-                    for k in range(1, win.size):
-                        lam_curr = params.omega + params.alpha * win[k - 1] + params.beta * lam_curr
+                    for y_k in win[:-1].tolist():
+                        lam_curr = params.omega + params.alpha * y_k + params.beta * lam_curr
                 else:
                     last_fit_ok = False
             else:
@@ -668,9 +653,9 @@ def estimate_ingarch_causal(
 
     return pd.DataFrame(
         {
-            "ingarch_n": n_t,
-            "ingarch_lambda": lam_t,
-            "ingarch_fit_ok": fit_ok,
+            "ingarch_n": np.array(n_t, dtype=np.float64),
+            "ingarch_lambda": np.array(lam_t, dtype=np.float64),
+            "ingarch_fit_ok": np.array(fit_ok, dtype=bool),
         },
         index=events.index,
     )
@@ -726,39 +711,28 @@ def build_regime_frame(
     )
 
     # Hysteresis regime state machine: calm | stress | depeg
-    n = len(idx)
     depeg_arr = depeg_df["depeg_flag"].to_numpy(dtype=bool)
     vr_arr = vol_ratio.to_numpy(dtype=np.float64)
-    regime_arr = np.full(n, "calm", dtype=object)
-    stress_flag = np.zeros(n, dtype=bool)
-
+    enter_stress = (
+        depeg_arr
+        | (stress_prob >= cfg.markov_enter_prob)
+        | (vr_arr >= cfg.vol_ratio_enter)
+        | (cusum_var >= cfg.cusum_var_h)
+        | (cusum_mean >= cfg.cusum_mean_h)
+    )
+    exit_stress = (
+        ~depeg_arr
+        & (stress_prob <= cfg.markov_exit_prob)
+        & (vr_arr <= cfg.vol_ratio_exit)
+        & (cusum_var < cfg.cusum_var_h)
+        & (cusum_mean < cfg.cusum_mean_h)
+    )
+    stress_flag: list[bool] = []
     in_stress = False
-    for t in range(n):
-        if depeg_arr[t]:
-            regime_arr[t] = "depeg"
-            stress_flag[t] = True
-            in_stress = True
-            continue
-
-        if not in_stress:
-            if (
-                stress_prob[t] >= cfg.markov_enter_prob
-                or vr_arr[t] >= cfg.vol_ratio_enter
-                or cusum_var[t] >= cfg.cusum_var_h
-                or cusum_mean[t] >= cfg.cusum_mean_h
-            ):
-                in_stress = True
-        else:
-            if (
-                stress_prob[t] <= cfg.markov_exit_prob
-                and vr_arr[t] <= cfg.vol_ratio_exit
-                and cusum_var[t] < cfg.cusum_var_h
-                and cusum_mean[t] < cfg.cusum_mean_h
-            ):
-                in_stress = False
-
-        stress_flag[t] = in_stress
-        regime_arr[t] = "stress" if in_stress else "calm"
+    for enter_t, exit_t in zip(enter_stress.tolist(), exit_stress.tolist(), strict=True):
+        in_stress = not exit_t if in_stress else enter_t
+        stress_flag.append(in_stress)
+    regime_arr = np.select([depeg_arr, np.array(stress_flag, dtype=bool)], ["depeg", "stress"], default="calm")
 
     # Layer 3: Shock events and self-excitation (INGARCH + fixed bar-unit Hawkes)
     shock_event = (

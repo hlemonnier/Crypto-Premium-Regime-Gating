@@ -213,7 +213,9 @@ def _causal_bar_adv_usd(
         return pd.Series(float(floor_usd), index=close.index, dtype=float)
 
     adv = dollar_vol.rolling(window=max(2, int(window)), min_periods=max(2, int(min_periods))).median().shift(1)
-    fallback = dollar_vol.expanding(min_periods=1).median().shift(1)
+    # The expanding fallback only fills missing rolling values, so it stops at the last one
+    n_fallback = int(np.flatnonzero(adv.isna().to_numpy()).max(initial=-1)) + 1
+    fallback = dollar_vol.iloc[:n_fallback].expanding(min_periods=1).median().shift(1)
     adv = adv.fillna(fallback).fillna(float(floor_usd)).clip(lower=float(max(1.0, floor_usd)))
     return adv
 

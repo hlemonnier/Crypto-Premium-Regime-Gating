@@ -13,6 +13,7 @@ Structural guarantees:
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from itertools import product
 from typing import Any
@@ -22,6 +23,7 @@ import pandas as pd
 
 from src.backtest import (
     BacktestConfig,
+    build_trade_log,
     compute_funding_differential,
     compute_portfolio_one_way_cost_bps,
     run_tradeable_backtest,
@@ -34,9 +36,16 @@ from src.stats import (
     max_drawdown_from_returns,
     periods_per_year_from_freq,
     probabilistic_sharpe_ratio,
-    stationary_block_bootstrap_delta,
+    stationary_block_bootstrap_deltas,
 )
-from src.strategy import StrategyConfig, build_naive_signals, build_strategy_signals
+from src.strategy import (
+    CalibratedEdgeConfig,
+    StrategyConfig,
+    build_calibrated_edge_signals,
+    build_naive_signals,
+    build_strategy_signals,
+    estimate_causal_ou_params,
+)
 
 # ---------------------------------------------------------------------------
 # Faithful Legacy v1 Benchmark (Original Repo Logic, Honest Tradeable Accounting)
@@ -174,6 +183,15 @@ def compute_regime_attribution(
             }
         )
     return pd.DataFrame(rows)
+
+
+def _bootstrap_block_bars(n_bars: int, bar_minutes: float, cfg: StrategyConfig) -> int:
+    """Mean bootstrap block: the longest planned holding period, or a tenth of a short sample.
+
+    Shorter blocks cut open trades apart, so losses that later reverse no longer do so.
+    """
+    holding_bars = round((cfg.max_holding_hours * 60.0) / max(bar_minutes, 1e-6))
+    return max(1, min(holding_bars, n_bars // 10))
 
 
 # ---------------------------------------------------------------------------
@@ -352,20 +370,16 @@ def run_ablation_and_benchmarks(
     attribution_df = pd.concat(attribution_frames, ignore_index=True) if attribution_frames else pd.DataFrame()
 
     # Paired Politis-Romano stationary block-bootstrap 95% CIs
-    boot_rows: list[dict[str, Any]] = []
-    if "05_upgraded_v2" in logs:
-        ret_v2 = logs["05_upgraded_v2"]["net_pnl"]
-        for ref_name in ("01_naive_2leg", "00_legacy_v1_honest", "04_plus_cost_carry_deadband"):
-            if ref_name not in logs:
-                continue
-            delta = stationary_block_bootstrap_delta(
-                ret_v2,
-                logs[ref_name]["net_pnl"],
-                periods_per_year=ppy,
-                n_boot=n_boot,
-                seed=seed,
-            )
-            boot_rows.append({"comparison": f"05_upgraded_v2_vs_{ref_name}", **delta})
+    references = ("01_naive_2leg", "00_legacy_v1_honest", "04_plus_cost_carry_deadband")
+    deltas = stationary_block_bootstrap_deltas(
+        logs["05_upgraded_v2"]["net_pnl"],
+        {name: logs[name]["net_pnl"] for name in references},
+        periods_per_year=ppy,
+        n_boot=n_boot,
+        avg_block_len=_bootstrap_block_bars(len(idx), bar_minutes, strategy_cfg),
+        seed=seed,
+    )
+    boot_rows = [{"comparison": f"05_upgraded_v2_vs_{name}", **delta} for name, delta in deltas.items()]
     bootstrap_df = pd.DataFrame(boot_rows)
 
     # Self-excitation convergence diagnostics (proving Hawkes + INGARCH actually work cleanly!)
@@ -489,7 +503,14 @@ def run_purged_walkforward(
             "bootstrap": pd.DataFrame(),
         }
 
-    # Build hyperparameter grid (compact, economically interpretable)
+    # Build hyperparameter grid (compact, economically interpretable).
+    # A parameter that the given grid leaves out keeps its configured value.
+    configured = {
+        "entry_cost_multiplier": strategy_cfg.entry_cost_multiplier,
+        "carry_weight": strategy_cfg.carry_weight,
+        "rebalance_deadband": strategy_cfg.rebalance_deadband,
+        "markov_enter_prob": regime_cfg.markov_enter_prob,
+    }
     default_grid = {
         "entry_cost_multiplier": [1.0, 1.5, 2.0],
         "carry_weight": [0.0, 0.5, 1.0],
@@ -497,10 +518,12 @@ def run_purged_walkforward(
         "markov_enter_prob": [0.75, 0.90],
     }
     gs = grid_spec or default_grid
-    entry_mults = [float(x) for x in gs.get("entry_cost_multiplier", default_grid["entry_cost_multiplier"])]
-    carry_ws = [float(x) for x in gs.get("carry_weight", default_grid["carry_weight"])]
-    deadbands = [float(x) for x in gs.get("rebalance_deadband", default_grid["rebalance_deadband"])]
-    markov_ps = [float(x) for x in gs.get("markov_enter_prob", default_grid["markov_enter_prob"])]
+    unknown = sorted(set(gs) - set(configured))
+    if unknown:
+        raise ValueError(f"Unknown walk-forward grid parameters: {unknown}. Expected a subset of {sorted(configured)}.")
+    entry_mults, carry_ws, deadbands, markov_ps = (
+        [float(x) for x in gs.get(name, [value])] for name, value in configured.items()
+    )
 
     combos = [
         {
@@ -512,6 +535,10 @@ def run_purged_walkforward(
         for em, cw, db, mp in product(entry_mults, carry_ws, deadbands, markov_ps)
     ]
     n_trials = len(combos)
+
+    # Align settlements to the bars once, because every backtest below looks them up again
+    if funding is not None and not funding.empty:
+        funding = funding.reindex(idx)
 
     # Precompute strictly causal (prefix-invariant!) decomposition, costs, funding,
     # and regime frames for each distinct markov_enter_prob value.
@@ -536,6 +563,11 @@ def run_purged_walkforward(
 
     sig_legacy_full = build_legacy_v1_signals(decomp_full, bar_freq=freq_str)
 
+    # OU dynamics do not depend on the grid
+    signal_minutes = infer_bar_minutes(idx, bar_freq=freq_str)
+    ou_basis = estimate_causal_ou_params(decomp_full["basis_smooth"], bar_minutes=signal_minutes, cfg=strategy_cfg)
+    ou_fx = estimate_causal_ou_params(decomp_full["fx_hat"], bar_minutes=signal_minutes, cfg=strategy_cfg)
+
     # Precompute full causal trade logs for each combo ONCE (strictly causal prefix-invariant!),
     # then select best combo on each fold STRICTLY using metrics over [train_start, train_end_purged]!
     combo_logs: list[pd.DataFrame] = []
@@ -557,8 +589,10 @@ def run_purged_walkforward(
             funding_diff_8h=f_diff_full if bt_cfg.include_funding else None,
             bar_freq=freq_str,
             cfg=sc,
+            ou_basis=ou_basis,
+            ou_fx=ou_fx,
         )
-        tlog, _, _ = run_tradeable_backtest(
+        tlog = build_trade_log(
             prices,
             sig_df["target_position"],
             usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
@@ -566,16 +600,14 @@ def run_purged_walkforward(
             funding=funding,
             liquidity=liquidity,
             one_way_cost_bps=c1_full,
-            action=sig_df["action"],
             bar_freq=freq_str,
         )
-        combo_logs.append(tlog)
+        combo_logs.append(tlog[["pos_sig", "pos_exec", "net_pnl"]])
 
     fold_rows: list[dict[str, Any]] = []
     selections: list[tuple[dict[str, float], float, int]] = []
     v2_target = pd.Series(0.0, index=idx)
     oos_mask = np.zeros(len(idx), dtype=bool)
-    train_trial_sharpes_bar: list[float] = []
 
     for fold in folds:
         tr_mask = (idx >= fold["train_start"]) & (idx <= fold["train_end_purged"])
@@ -589,15 +621,14 @@ def run_purged_walkforward(
         fold_train_srs_bar: list[float] = []
 
         for c_i, tlog in enumerate(combo_logs):
-            tr_sub = tlog.loc[tr_mask]
-            tr_ret = tr_sub["net_pnl"].to_numpy(dtype=np.float64)
+            tr_ret = tlog["net_pnl"].to_numpy(dtype=np.float64)[tr_mask]
             tr_std = float(np.std(tr_ret, ddof=1)) if tr_ret.size > 1 else 0.0
             tr_sr_bar = float(np.mean(tr_ret) / tr_std) if tr_std > 1e-15 else 0.0
             tr_sr_ann = tr_sr_bar * math.sqrt(ppy)
             fold_train_srs_bar.append(tr_sr_bar)
 
             # Count position entries in train window
-            pos_tr = tr_sub["pos_exec"].to_numpy(dtype=np.float64)
+            pos_tr = tlog["pos_exec"].to_numpy(dtype=np.float64)[tr_mask]
             prev_tr = np.concatenate([[0.0], pos_tr[:-1]])
             n_entries = int(np.sum((prev_tr == 0.0) & (pos_tr != 0.0)) + np.sum((prev_tr * pos_tr) < 0.0))
 
@@ -611,7 +642,6 @@ def run_purged_walkforward(
                 best_train_sr = tr_sr_ann
                 best_train_trades = n_entries
 
-        train_trial_sharpes_bar.extend(fold_train_srs_bar)
         selections.append((combos[best_idx], best_train_sr, best_train_trades))
         v2_target.loc[te_mask] = combo_logs[best_idx]["pos_sig"].loc[te_mask]
         oos_mask |= te_mask
@@ -619,7 +649,7 @@ def run_purged_walkforward(
     # Run each strategy as one account that starts flat at the first test bar. It pays to enter
     # any position inherited from the training period and to trade between selected rules.
     def _oos_account(target: pd.Series) -> pd.DataFrame:
-        log, _, _ = run_tradeable_backtest(
+        return build_trade_log(
             prices,
             target.where(oos_mask, 0.0),
             usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
@@ -629,7 +659,6 @@ def run_purged_walkforward(
             one_way_cost_bps=c1_full,
             bar_freq=freq_str,
         )
-        return log
 
     log_v2 = _oos_account(v2_target)
     log_naive = _oos_account(sig_naive_full["target_position"])
@@ -686,17 +715,26 @@ def run_purged_walkforward(
         }
     )
 
-    trial_sr_std = float(np.std(train_trial_sharpes_bar, ddof=1)) if len(train_trial_sharpes_bar) > 1 else None
+    # Same rule and risk per unit of position, held at v2's average size
+    v2_size = float(log_v2.loc[oos_mask, "pos_held"].abs().mean())
+    naive_size = float(log_naive.loc[oos_mask, "pos_held"].abs().mean())
+    stitched_matched = stitched_naive * (v2_size / naive_size if naive_size > 0.0 else 0.0)
+
+    # Dispersion across trials on the last, longest training window
+    trial_sr_std = float(np.std(fold_train_srs_bar, ddof=1)) if len(fold_train_srs_bar) > 1 else None
 
     summary_rows: list[dict[str, Any]] = []
     for label, ser, trials in (
         ("upgraded_v2_wf_oos", stitched_v2, n_trials),
         ("naive_2leg_oos", stitched_naive, 1),
+        ("naive_2leg_same_exposure_oos", stitched_matched, 1),
         ("legacy_v1_honest_oos", stitched_legacy, 1),
     ):
         lo = lo_sharpe_inference(ser, periods_per_year=ppy)
-        psr = probabilistic_sharpe_ratio(ser)
-        dsr = deflated_sharpe_ratio(ser, n_trials=trials, trial_sr_std_bar=trial_sr_std if trials > 1 else None)
+        psr = probabilistic_sharpe_ratio(ser, inference=lo)
+        dsr = deflated_sharpe_ratio(
+            ser, n_trials=trials, trial_sr_std_bar=trial_sr_std if trials > 1 else None, inference=lo
+        )
         arr = ser.to_numpy(dtype=np.float64)
         cum_ret = float(np.prod(1.0 + np.clip(arr, -0.999999, None)) - 1.0)
         mdd = max_drawdown_from_returns(arr)
@@ -720,28 +758,19 @@ def run_purged_walkforward(
         )
     stitched_summary = pd.DataFrame(summary_rows)
 
-    boot_rows = [
+    deltas = stationary_block_bootstrap_deltas(
+        stitched_v2,
         {
-            "comparison": "wf_oos_v2_vs_naive",
-            **stationary_block_bootstrap_delta(
-                stitched_v2,
-                stitched_naive,
-                periods_per_year=ppy,
-                n_boot=n_boot,
-                seed=seed,
-            ),
+            "wf_oos_v2_vs_naive": stitched_naive,
+            "wf_oos_v2_vs_naive_same_exposure": stitched_matched,
+            "wf_oos_v2_vs_legacy_v1": stitched_legacy,
         },
-        {
-            "comparison": "wf_oos_v2_vs_legacy_v1",
-            **stationary_block_bootstrap_delta(
-                stitched_v2,
-                stitched_legacy,
-                periods_per_year=ppy,
-                n_boot=n_boot,
-                seed=seed + 1,
-            ),
-        },
-    ]
+        periods_per_year=ppy,
+        n_boot=n_boot,
+        avg_block_len=_bootstrap_block_bars(len(stitched_v2), bar_minutes, strategy_cfg),
+        seed=seed,
+    )
+    boot_rows = [{"comparison": name, **delta} for name, delta in deltas.items()]
 
     return {
         "fold_metrics": fold_df,
@@ -782,6 +811,10 @@ def run_fee_latency_sensitivity(
     bar_minutes = infer_bar_minutes(idx, bar_freq=bar_freq)
     freq_str = bar_freq or f"{round(bar_minutes)}min"
 
+    # Align settlements to the bars once, because every backtest below looks them up again
+    if funding is not None and not funding.empty:
+        funding = funding.reindex(idx)
+
     decomp = decompose_premium(prices, cfg=decomp_cfg, bar_freq=freq_str)
     reg_fast = replace(regime_cfg, enable_ingarch=False, enable_hawkes=False)
     regimes = build_regime_frame(decomp, cfg=reg_fast, bar_freq=freq_str)
@@ -798,6 +831,11 @@ def run_fee_latency_sensitivity(
     )
     sig_legacy = build_legacy_v1_signals(decomp, bar_freq=freq_str)
 
+    # OU dynamics do not depend on the fee
+    signal_minutes = infer_bar_minutes(idx, bar_freq=freq_str)
+    ou_basis = estimate_causal_ou_params(decomp["basis_smooth"], bar_minutes=signal_minutes, cfg=strategy_cfg)
+    ou_fx = estimate_causal_ou_params(decomp["fx_hat"], bar_minutes=signal_minutes, cfg=strategy_cfg)
+
     rows: list[dict[str, Any]] = []
     # Full 2D fee x latency grid for upgraded_v2 (cost-aware: re-computes deadband for each fee tier!)
     # and 1D fee/latency slices for naive and legacy_v1 at base delay / base fee.
@@ -811,6 +849,8 @@ def run_fee_latency_sensitivity(
             funding_diff_8h=f_diff if bt_f.include_funding else None,
             bar_freq=freq_str,
             cfg=replace(strategy_cfg, use_depeg_gate=True, use_regime_gate=True, use_self_exciting_gate=False),
+            ou_basis=ou_basis,
+            ou_fx=ou_fx,
         )
 
         for delay in delays:
@@ -861,3 +901,169 @@ def run_fee_latency_sensitivity(
                     )
 
     return pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Fixed Rules Across Pairs, Before and After the Development Period
+# ---------------------------------------------------------------------------
+
+def daily_returns(net_pnl: pd.Series) -> pd.Series:
+    """Compound bar-close returns by UTC day. The bar closing at midnight belongs to the day before."""
+    day = (net_pnl.index - pd.Timedelta(1, "ns")).floor("D")
+    return (1.0 + net_pnl).groupby(day).prod() - 1.0
+
+
+def _count_entries(pos_exec: pd.Series) -> int:
+    """Number of times an account that starts flat opens a position or flips its side."""
+    side = np.sign(pos_exec.to_numpy(dtype=np.float64))
+    return int(np.sum((side != 0.0) & (side != np.concatenate([[0.0], side[:-1]]))))
+
+
+def _rule_targets(
+    decomp: pd.DataFrame,
+    regimes: pd.DataFrame,
+    *,
+    one_way_cost_bps: pd.Series,
+    funding_diff_8h: pd.Series | None,
+    bar_freq: str,
+    strategy_cfg: StrategyConfig,
+    edge_cfg: CalibratedEdgeConfig,
+    backtest_cfg: BacktestConfig,
+) -> dict[str, pd.Series]:
+    """Target positions of the baseline, v2 and the calibrated-edge rule on one pair."""
+    naive = build_naive_signals(decomp["p_raw"], entry_bps=backtest_cfg.naive_entry_bps, exit_bps=backtest_cfg.naive_exit_bps)
+    inputs: dict[str, Any] = {
+        "one_way_cost_bps": one_way_cost_bps,
+        "funding_diff_8h": funding_diff_8h,
+        "bar_freq": bar_freq,
+    }
+    v2_cfg = replace(strategy_cfg, use_depeg_gate=True, use_regime_gate=True, use_self_exciting_gate=False)
+    return {
+        "naive_2leg": naive["target_position"],
+        "upgraded_v2": build_strategy_signals(decomp, regimes, **inputs, cfg=v2_cfg)["target_position"],
+        "calibrated_edge": build_calibrated_edge_signals(decomp, regimes, **inputs, cfg=edge_cfg)["target_position"],
+    }
+
+
+def run_cross_pair_comparison(
+    prices: pd.DataFrame,
+    *,
+    windows: Mapping[str, tuple[pd.Timestamp, pd.Timestamp]],
+    assets: Sequence[str],
+    funding: pd.DataFrame | None = None,
+    decomp_cfg: DecompositionConfig | None = None,
+    regime_cfg: RegimeConfig | None = None,
+    strategy_cfg: StrategyConfig | None = None,
+    edge_cfg: CalibratedEdgeConfig | None = None,
+    backtest_cfg: BacktestConfig | None = None,
+    scenarios: Sequence[tuple[float, int]] | None = None,
+    bar_freq: str | None = None,
+) -> dict[str, pd.DataFrame]:
+    """Run fixed rules on every pair and as one equally weighted book, in each time window.
+
+    A window (start, end] is a separate account that starts flat and pays to enter any position its
+    rule already holds. Earlier bars only warm up the filters. ``scenarios`` lists the
+    (fee_bps_per_leg, execution_delay_bars) pairs to run and defaults to the configured one.
+
+    Returns ``summary``, one row per window, scenario, rule and pair, and ``returns``, the per-bar
+    net returns under the first scenario.
+    """
+    decomp_cfg = decomp_cfg or DecompositionConfig()
+    regime_cfg = replace(regime_cfg or RegimeConfig(), enable_ingarch=False, enable_hawkes=False)
+    strategy_cfg = strategy_cfg or StrategyConfig()
+    edge_cfg = edge_cfg or CalibratedEdgeConfig()
+    backtest_cfg = replace(backtest_cfg or BacktestConfig(), track="2leg_direct")
+    scenarios = scenarios or [(backtest_cfg.fee_bps_per_leg, backtest_cfg.execution_delay_bars)]
+
+    idx = prices.index
+    freq_str = bar_freq or f"{round(infer_bar_minutes(idx))}min"
+    if funding is not None and not funding.empty:
+        funding = funding.reindex(idx)
+
+    logs: dict[tuple[str, float, int, str, str], pd.DataFrame] = {}
+    for asset in assets:
+        others = tuple(a for a in assets if a != asset)
+        decomp = decompose_premium(prices, cfg=replace(decomp_cfg, target_asset=asset, proxy_assets=others), bar_freq=freq_str)
+        regimes = build_regime_frame(decomp, cfg=regime_cfg, bar_freq=freq_str)
+        for fee, delay in scenarios:
+            bt = replace(backtest_cfg, target_asset=asset, fee_bps_per_leg=float(fee), execution_delay_bars=int(delay))
+            cost = compute_portfolio_one_way_cost_bps(prices, bt)
+            _, funding_diff = compute_funding_differential(idx, funding, bt)
+            targets = _rule_targets(
+                decomp,
+                regimes,
+                one_way_cost_bps=cost,
+                funding_diff_8h=funding_diff if bt.include_funding else None,
+                bar_freq=freq_str,
+                strategy_cfg=strategy_cfg,
+                edge_cfg=edge_cfg,
+                backtest_cfg=bt,
+            )
+            for window, (start, end) in windows.items():
+                inside = (idx > start) & (idx <= end)
+                for rule, target in targets.items():
+                    log = build_trade_log(
+                        prices,
+                        target.where(inside, 0.0),
+                        usdc_usdt_rate=decomp["usdc_usdt_rate"],
+                        cfg=bt,
+                        funding=funding,
+                        one_way_cost_bps=cost,
+                        bar_freq=freq_str,
+                    )
+                    logs[window, fee, delay, rule, asset] = log.loc[inside]
+
+    flows = ["net_pnl", "gross_pnl", "funding_pnl", "costs", "turnover"]
+    holdings = {asset: [asset] for asset in assets} | {"book": list(assets)}
+    rows: list[dict[str, Any]] = []
+    returns: dict[str, pd.Series] = {}
+    for window, (fee, delay), rule in product(windows, scenarios, ("naive_2leg", "upgraded_v2", "calibrated_edge")):
+        for name, held in holdings.items():
+            accounts = [logs[window, fee, delay, rule, asset] for asset in held]
+            account = pd.DataFrame(np.mean([log[flows].to_numpy() for log in accounts], axis=0), index=accounts[0].index, columns=flows)
+            net = account["net_pnl"]
+            inference = lo_sharpe_inference(daily_returns(net), periods_per_year=365.25, max_lag=10)
+            rows.append(
+                {
+                    "window": window,
+                    "fee_bps_per_leg": float(fee),
+                    "execution_delay_bars": int(delay),
+                    "rule": rule,
+                    "pair": name,
+                    "net_return_bps": float((np.prod(1.0 + net.to_numpy()) - 1.0) * 1e4),
+                    "max_drawdown_bps": max_drawdown_from_returns(net.to_numpy()) * 1e4,
+                    "sharpe_ann": inference["sharpe_ann"],
+                    "se_sharpe_ann": inference["se_sharpe_ann"],
+                    "t_stat_lo": inference["t_stat_lo"],
+                    "gross_pnl_bps": float(account["gross_pnl"].sum() * 1e4),
+                    "funding_pnl_bps": float(account["funding_pnl"].sum() * 1e4),
+                    "costs_bps": float(account["costs"].sum() * 1e4),
+                    "turnover": float(account["turnover"].sum()),
+                    "n_entries": sum(_count_entries(log["pos_exec"]) for log in accounts),
+                    "active_ratio": float(np.mean([(log["pos_held"] != 0.0).mean() for log in accounts])),
+                }
+            )
+            if (fee, delay) == tuple(scenarios[0]):
+                returns[f"{window}/{rule}/{name}"] = net
+    return {"summary": pd.DataFrame(rows), "returns": pd.DataFrame(returns)}
+
+
+def bootstrap_daily_net_return(
+    returns: pd.Series,
+    benchmark: pd.Series | None = None,
+    *,
+    block_days: int,
+    n_boot: int = 1000,
+    seed: int = 42,
+) -> dict[str, float]:
+    """Stationary-bootstrap 95% interval for the total net return in bps, against a benchmark or cash."""
+    daily = daily_returns(returns)
+    other = daily_returns(benchmark) if benchmark is not None else pd.Series(0.0, index=daily.index)
+    delta = stationary_block_bootstrap_deltas(
+        daily, {"b": other}, periods_per_year=365.25, n_boot=n_boot, avg_block_len=block_days, seed=seed
+    )["b"]
+    return {
+        "delta_net_bps": delta["delta_cum_return"] * 1e4,
+        "ci_low_bps": delta["delta_cum_return_ci_low"] * 1e4,
+        "ci_high_bps": delta["delta_cum_return_ci_high"] * 1e4,
+    }

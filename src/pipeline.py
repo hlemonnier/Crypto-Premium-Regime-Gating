@@ -6,6 +6,9 @@ Usage:
 
   Full multi-dataset research study (12m walk-forward + 1m stress episodes + ablations + sensitivity):
     python3 -m src.pipeline --study --config configs/config.yaml --output-dir reports/tables
+
+  Fixed rules on four pairs after the development period (March 2025 to November 2026):
+    python3 -m src.pipeline --holdout --config configs/config.yaml --output-dir reports/tables
 """
 
 from __future__ import annotations
@@ -24,26 +27,23 @@ import yaml
 from src.backtest import BacktestConfig
 from src.decomposition import DecompositionConfig, infer_bar_minutes
 from src.evaluation import (
+    bootstrap_daily_net_return,
+    daily_returns,
     run_ablation_and_benchmarks,
+    run_cross_pair_comparison,
     run_fee_latency_sensitivity,
     run_purged_walkforward,
 )
 from src.regimes import RegimeConfig
-from src.strategy import StrategyConfig
+from src.strategy import CalibratedEdgeConfig, StrategyConfig
 
 
 def _build_dataclass(cls: Any, data: dict[str, Any] | None) -> Any:
     raw = data or {}
-    valid = {f.name for f in fields(cls)}
-    kwargs: dict[str, Any] = {}
-    for k, v in raw.items():
-        if k not in valid:
-            continue
-        if isinstance(v, list) and k == "proxy_assets":
-            kwargs[k] = tuple(v)
-        else:
-            kwargs[k] = v
-    return cls(**kwargs)
+    unknown = sorted(set(raw) - {f.name for f in fields(cls)})
+    if unknown:
+        raise ValueError(f"Unknown {cls.__name__} settings: {unknown}")
+    return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in raw.items()})
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -412,12 +412,91 @@ def run_full_study(
     }
 
 
+def run_holdout_study(
+    config: dict[str, Any],
+    *,
+    dataset_path: str | Path = "data/processed/binance_usdm_2024_2026_5m",
+    output_dir: str | Path = "reports/tables",
+    n_boot: int = 1000,
+) -> dict[str, pd.DataFrame]:
+    """Run the configured rules after the period they were developed on, and continue the walk-forward."""
+    out = Path(output_dir) / "holdout"
+    out.mkdir(parents=True, exist_ok=True)
+    ds = load_dataset(dataset_path)
+    prices, funding = ds["prices"], ds["funding"]
+    decomp_cfg, regime_cfg, strategy_cfg, backtest_cfg = _extract_configs(config)
+    section = config["holdout"]
+    base = (backtest_cfg.fee_bps_per_leg, backtest_cfg.execution_delay_bars)
+    scenarios = [base]
+    scenarios += [(fee, base[1]) for fee in section["fee_bps_per_leg_grid"] if fee != base[0]]
+    scenarios += [(base[0], delay) for delay in section["latency_bars_grid"] if delay != base[1]]
+    split = pd.Timestamp(section["development_end"], tz="UTC")
+
+    print(f"[holdout] Running fixed rules on {section['assets']} ({len(prices)} rows)")
+    res = run_cross_pair_comparison(
+        prices,
+        windows={"development": (prices.index[0], split), "holdout": (split, prices.index[-1])},
+        assets=section["assets"],
+        funding=funding,
+        decomp_cfg=decomp_cfg,
+        regime_cfg=regime_cfg,
+        strategy_cfg=strategy_cfg,
+        edge_cfg=_build_dataclass(CalibratedEdgeConfig, config.get("calibrated_edge")),
+        backtest_cfg=backtest_cfg,
+        scenarios=scenarios,
+        bar_freq=ds["bar_freq"],
+    )
+
+    returns = res["returns"].filter(like="holdout/").dropna()
+    target = str(section["assets"][0])
+    boot_rows: list[dict[str, Any]] = []
+    for pair in (target, "book"):
+        edge = returns[f"holdout/calibrated_edge/{pair}"]
+        for name in ("cash", "naive_2leg", "upgraded_v2"):
+            benchmark = None if name == "cash" else returns[f"holdout/{name}/{pair}"]
+            for block_days in section["bootstrap_block_days"]:
+                interval = bootstrap_daily_net_return(edge, benchmark, block_days=block_days, n_boot=n_boot)
+                boot_rows.append({"rule": "calibrated_edge", "pair": pair, "benchmark": name, "block_days": block_days, **interval})
+    daily = pd.DataFrame({name.removeprefix("holdout/"): daily_returns(returns[name]) for name in returns}) * 1e4
+    daily.index.name = "date_utc"
+
+    print("[holdout] Continuing the monthly walk-forward...")
+    wf_cfg = config.get("walkforward", {})
+    wf = run_purged_walkforward(
+        prices,
+        funding=funding,
+        decomp_cfg=decomp_cfg,
+        regime_cfg=regime_cfg,
+        strategy_cfg=strategy_cfg,
+        backtest_cfg=backtest_cfg,
+        grid_spec=wf_cfg.get("grid"),
+        min_train_months=int(wf_cfg.get("min_train_months", 3)),
+        embargo_hours=float(wf_cfg.get("embargo_hours", 24.0)),
+        min_train_trades=int(wf_cfg.get("min_train_trades", 15)),
+        bar_freq=ds["bar_freq"],
+        n_boot=n_boot,
+    )
+
+    tables = {
+        "fixed_rules": res["summary"],
+        "bootstrap": pd.DataFrame(boot_rows),
+        "daily_returns_bps": daily.round(4).reset_index(),
+        "walkforward_folds": wf["fold_metrics"],
+        "walkforward_oos_summary": wf["stitched_summary"],
+    }
+    for name, table in tables.items():
+        table.to_csv(out / f"{name}.csv", index=False)
+    print(f"[holdout] Complete. Exported clean tables to {out}")
+    return tables
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Crypto Premium Regime Gating — Causal Quant Pipeline")
     parser.add_argument("--config", default="configs/config.yaml", help="Path to YAML config.")
     parser.add_argument("--dataset", default=None, help="Path to single dataset directory or parquet fixture.")
     parser.add_argument("--study", action="store_true", help="Run full multi-dataset study + walk-forward + sensitivity.")
-    parser.add_argument("--data-root", default="data/processed", help="Processed datasets directory for --study.")
+    parser.add_argument("--holdout", action="store_true", help="Run the fixed rules on four pairs after the development period.")
+    parser.add_argument("--data-root", default="data/processed", help="Processed datasets directory for --study and --holdout.")
     parser.add_argument("--output-dir", default=None, help="Output directory for exported tables.")
     parser.add_argument("--n-boot", type=int, default=500, help="Bootstrap replications.")
     return parser.parse_args()
@@ -429,6 +508,12 @@ def main() -> None:
     if args.study:
         out_dir = args.output_dir or config.get("outputs", {}).get("tables_dir", "reports/tables")
         run_full_study(config, data_root=args.data_root, output_dir=out_dir, n_boot=args.n_boot)
+        return
+
+    if args.holdout:
+        out_dir = args.output_dir or config.get("outputs", {}).get("tables_dir", "reports/tables")
+        dataset_path = Path(args.data_root) / "binance_usdm_2024_2026_5m"
+        run_holdout_study(config, dataset_path=dataset_path, output_dir=out_dir, n_boot=args.n_boot)
         return
 
     dataset = args.dataset or config.get("data", {}).get("default_dataset", "data/fixtures/bybit_svb_depeg_2023_5m.parquet")

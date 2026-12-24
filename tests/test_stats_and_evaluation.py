@@ -11,11 +11,16 @@ import pytest
 
 from src.backtest import BacktestConfig, compute_portfolio_one_way_cost_bps
 from src.decomposition import DecompositionConfig, decompose_premium
-from src.evaluation import _build_monthly_walkforward_folds, run_purged_walkforward
-from src.pipeline import load_config, run_single_dataset
+from src.evaluation import (
+    _bootstrap_block_bars,
+    _build_monthly_walkforward_folds,
+    run_purged_walkforward,
+)
+from src.pipeline import _extract_configs, load_config, run_single_dataset
 from src.regimes import RegimeConfig, build_regime_frame
 from src.stats import (
     deflated_sharpe_ratio,
+    expected_shortfall,
     lo_sharpe_inference,
     probabilistic_sharpe_ratio,
     stationary_block_bootstrap_delta,
@@ -43,7 +48,48 @@ def test_lo_sharpe_inference_positive_autocorrelation_widens_se() -> None:
     inf_ar = lo_sharpe_inference(ar, periods_per_year=252.0)
 
     assert inf_ar["lrv_ratio"] > 2.0
-    assert inf_ar["se_sharpe_ann"] > inf_iid["se_sharpe_ann"] * 1.4
+    assert inf_ar["se_sharpe_bar"] > inf_iid["se_sharpe_bar"] * 1.4
+    assert inf_ar["t_stat_lo"] < inf_iid["t_stat_lo"] / 1.4
+    # The per-bar Sharpe is the same, but persistent returns carry more risk per year
+    assert inf_ar["sharpe_ann"] < inf_iid["sharpe_ann"] / 1.4
+
+
+def test_sharpe_inference_holds_its_size_under_intraday_price_bounce() -> None:
+    """Zero-mean returns with bounce must give t-stats of unit spread and the Sharpe of daily returns."""
+    rng = np.random.default_rng(102)
+    days, bars = 60, 288
+    ppy = 365.25 * bars
+    t_stats = []
+    for _ in range(150):
+        price_error = rng.normal(0.0, 3.0, size=days * bars + 1)
+        returns = (rng.normal(0.0, 1.0, size=days * bars) + np.diff(price_error)) * 1e-5
+        t_stats.append(lo_sharpe_inference(returns, periods_per_year=ppy)["t_stat_lo"])
+    assert 0.8 < np.std(t_stats) < 1.25
+
+    returns += 2e-7
+    daily = returns.reshape(days, bars).sum(axis=1)
+    daily_sharpe = daily.mean() / daily.std(ddof=1) * np.sqrt(365.25)
+    inference = lo_sharpe_inference(returns, periods_per_year=ppy)
+    assert inference["sharpe_ann"] == pytest.approx(daily_sharpe, rel=0.35)
+    assert inference["se_sharpe_ann"] == pytest.approx(np.sqrt(365.25 / days), rel=0.05)
+
+
+def test_expected_shortfall_averages_only_the_worst_share_of_bars() -> None:
+    # Losses in 4% of bars: the worst 5% are the 40 losses and 10 flat bars, not all 1,000 bars
+    sparse = np.zeros(1000)
+    sparse[::25] = -10.0
+    assert expected_shortfall(sparse, alpha=0.05) == pytest.approx(-8.0)
+
+    # 5% of 30 bars is 1.5 bars
+    returns = np.arange(30.0)[::-1] - 20.0
+    assert expected_shortfall(returns, alpha=0.05) == pytest.approx((-20.0 + 0.5 * -19.0) / 1.5)
+    assert expected_shortfall(np.array([-3.0, 1.0, np.nan]), alpha=0.05) == pytest.approx(-3.0)
+
+
+def test_bootstrap_blocks_span_the_holding_period_or_a_tenth_of_a_short_sample() -> None:
+    cfg = StrategyConfig(max_holding_hours=120.0)
+    assert _bootstrap_block_bars(105_120, 5.0, cfg) == 1440
+    assert _bootstrap_block_bars(8_640, 1.0, cfg) == 864
 
 
 def test_psr_and_dsr_monotone_in_trial_count_and_bounded() -> None:
@@ -193,6 +239,27 @@ def test_pipeline_single_dataset_fixture_e2e_determinism_and_depeg_protection(tm
     assert dd_v2 > dd_naive * 0.15  # >85% MaxDD cut (actually ~98.9% cut on real fixture!)
 
 
+def test_unknown_settings_are_rejected_and_missing_grid_parameters_keep_their_configured_value() -> None:
+    config = load_config(CONFIG_PATH)
+    _extract_configs(config)
+    config["regimes"] = {**config["regimes"], "depeg_delta_bp": 20.0}
+    with pytest.raises(ValueError, match="depeg_delta_bp"):
+        _extract_configs(config)
+
+    prices = _make_five_month_hourly_panel(seed=55)
+    kwargs: dict[str, Any] = {
+        "decomp_cfg": DecompositionConfig(proxy_assets=("ETH", "SOL")),
+        "strategy_cfg": StrategyConfig(rebalance_deadband=0.4),
+        "bar_freq": "1h",
+        "n_boot": 10,
+    }
+    with pytest.raises(ValueError, match="max_holding_hours"):
+        run_purged_walkforward(prices, grid_spec={"max_holding_hours": [24.0, 48.0]}, **kwargs)
+    wf = run_purged_walkforward(prices, grid_spec={"entry_cost_multiplier": [1.0, 1.5]}, **kwargs)
+    assert wf["n_trials"] == 2
+    assert (wf["fold_metrics"]["selected_deadband"] == 0.4).all()
+
+
 @pytest.mark.parametrize("seed", [126, 136])
 def test_walkforward_matches_one_account_that_pays_for_parameter_switches(seed: int) -> None:
     """Out-of-sample returns must match an account that starts flat and follows the selected rules.
@@ -221,6 +288,13 @@ def test_walkforward_matches_one_account_that_pays_for_parameter_switches(seed: 
         n_boot=20,
     )
     folds = wf["fold_metrics"]
+
+    # The same-exposure benchmark is the baseline account scaled to v2's average position
+    summary = wf["stitched_summary"].set_index("strategy")
+    baseline, matched = summary.loc["naive_2leg_oos"], summary.loc["naive_2leg_same_exposure_oos"]
+    assert matched["sharpe_ann"] == pytest.approx(baseline["sharpe_ann"])
+    assert 0.0 < matched["max_drawdown_bps"] / baseline["max_drawdown_bps"] < 1.0
+
     decomp = decompose_premium(prices, cfg=decomp_cfg, bar_freq="1h")
     regimes = build_regime_frame(decomp, cfg=regime_cfg, bar_freq="1h")
     cost = compute_portfolio_one_way_cost_bps(prices, bt_cfg)

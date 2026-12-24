@@ -59,6 +59,18 @@ class StrategyConfig:
     max_holding_hours: float = 120.0
 
 
+@dataclass(frozen=True)
+class CalibratedEdgeConfig:
+    """Weights and thresholds of the calibrated-edge rule, chosen on March 2024 to February 2025."""
+
+    fx_weight: float = 0.5
+    basis_weight: float = 1.0
+    funding_weight: float = 2.0
+    smooth_halflife_minutes: float = 30.0
+    entry_cost_multiple: float = 1.0
+    exit_edge_bps: float = -1.5
+
+
 def pava_isotonic_increasing(y: np.ndarray, weights: np.ndarray | None = None) -> np.ndarray:
     """Exact Pool-Adjacent-Violators Algorithm (PAVA) for non-decreasing isotonic regression."""
     y_arr = np.asarray(y, dtype=np.float64)
@@ -166,42 +178,46 @@ def estimate_causal_ou_params(
     h_def = int(np.clip(round(cfg.horizon_default_minutes / max(bar_minutes, 1e-6)), h_min, h_max))
 
     phi_arr = phi_raw.to_numpy(dtype=np.float64)
-    n = phi_arr.size
-    horizon_bars = np.full(n, h_def, dtype=np.int64)
-    rev_frac = np.full(n, 0.5, dtype=np.float64)  # conservative warmup prior (1 half-life = 50% reversion)
+    cases = [
+        # Warmup prior: 2 half-lives = 75% expected convergence over default horizon
+        ~np.isfinite(phi_arr),
+        # Negative or near-zero autocorrelation: pure high-frequency bounce, not OU mean reversion
+        phi_arr <= max(cfg.ou_phi_min, 0.0),
+        # Near unit-root drift: little of the gap closes even over the longest horizon
+        phi_arr >= cfg.ou_phi_max,
+    ]
+    phi_ou = np.where(np.logical_or.reduce(cases), 0.5, phi_arr)
 
-    for t in range(n):
-        p = phi_arr[t]
-        if not math.isfinite(p):
-            # Warmup prior: 2 half-lives = 75% expected convergence over default horizon
-            horizon_bars[t] = h_def
-            rev_frac[t] = 0.75
-            continue
-        if p <= cfg.ou_phi_min:
-            # Negative or near-zero autocorrelation: pure high-frequency bounce, not OU mean reversion
-            horizon_bars[t] = h_min
-            rev_frac[t] = 0.0
-            continue
-        if p >= cfg.ou_phi_max:
-            # Near unit-root drift: negligible expected mean reversion
-            horizon_bars[t] = h_max
-            rev_frac[t] = max(0.0, 1.0 - (cfg.ou_phi_max ** h_max))
-            continue
-
-        # Target horizon = 2 * OU half-life (captures ~75% convergence to parity/equilibrium)
-        hl = math.log(2.0) / (-math.log(p))
-        h_t = int(np.clip(round(2.0 * hl), h_min, h_max))
-        horizon_bars[t] = h_t
-        rev_frac[t] = float(np.clip(1.0 - (p ** h_t), 0.0, 0.90))
+    # Target horizon = 2 * OU half-life (captures ~75% convergence to parity/equilibrium)
+    half_life = math.log(2.0) / -np.log(phi_ou)
+    h_ou = np.clip(np.rint(2.0 * half_life), h_min, h_max)
+    # np.float_power rounds like the scalar ** operator. np.power may not.
+    rev_ou = np.clip(1.0 - np.float_power(phi_ou, h_ou), 0.0, 0.90)
+    rev_unit_root = np.clip(1.0 - np.float_power(np.clip(phi_arr, 0.0, 1.0), h_max), 0.0, 0.90)
 
     return pd.DataFrame(
         {
             "ou_phi": phi_raw,
-            "horizon_bars": horizon_bars.astype(np.int64),
-            "reversion_fraction": rev_frac,
+            "horizon_bars": np.select(cases, [h_def, h_min, h_max], default=h_ou).astype(np.int64),
+            "reversion_fraction": np.select(cases, [0.75, 0.0, rev_unit_root], default=rev_ou),
         },
         index=x.index,
     )
+
+
+def _ou_horizon_sigma_bps(phi: np.ndarray, horizon_bars: np.ndarray, vol_bps: np.ndarray) -> np.ndarray:
+    """Exact stationary OU conditional std (bps) over horizon H:
+
+      sigma_H = sigma_1 * sqrt((1 - phi^{2H}) / (1 - phi^2))
+
+    Bounded by stationary variance (fixes random-walk sqrt(H) over-scaling bug!).
+    """
+    h = np.maximum(horizon_bars, 1.0)
+    mean_reverting = (phi > 0.05) & (phi < 0.998)
+    phi_ou = np.where(mean_reverting, phi, 0.5)
+    ou_var_mult = (1.0 - np.float_power(phi_ou, 2.0 * h)) / np.maximum(1.0 - phi_ou * phi_ou, 1e-4)
+    ou_std_mult = np.where(mean_reverting, np.sqrt(np.maximum(ou_var_mult, 1.0)), np.minimum(np.sqrt(h), 6.0))
+    return np.maximum(np.minimum(ou_std_mult, 8.0) * np.maximum(vol_bps, 0.5), 2.0)
 
 
 def _compute_causal_pava_edge_bps(
@@ -262,6 +278,8 @@ def build_strategy_signals(
     bar_freq: str | None = None,
     cfg: StrategyConfig | None = None,
     signal_series: pd.Series | None = None,
+    ou_basis: pd.DataFrame | None = None,
+    ou_fx: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """Generate strictly causal target positions and actions via hysteresis control.
 
@@ -276,6 +294,11 @@ def build_strategy_signals(
     cfg              : StrategyConfig
     signal_series    : optional override for mispricing signal (defaults to decomp['basis_smooth'],
                        combined with depeg-gated fx_reversion_weight * decomp['fx_hat'] reversion)
+    ou_basis         : optional estimate_causal_ou_params output for the mispricing signal
+    ou_fx            : optional estimate_causal_ou_params output for decomp['fx_hat']
+
+    The OU estimates depend only on their input series and the ou_* and horizon_* settings, so a
+    sweep over other settings can compute them once and pass them in.
     """
     cfg = cfg or StrategyConfig()
     idx = decomp.index
@@ -290,7 +313,7 @@ def build_strategy_signals(
     basis_vol_bps = pd.to_numeric(decomp["basis_vol"], errors="coerce").fillna(1e-4).to_numpy(dtype=np.float64) * 1e4
 
     # Causal OU dynamics for idiosyncratic basis component
-    ou_df = estimate_causal_ou_params(disloc, bar_minutes=bar_minutes, cfg=cfg)
+    ou_df = ou_basis if ou_basis is not None else estimate_causal_ou_params(disloc, bar_minutes=bar_minutes, cfg=cfg)
     h_bars = ou_df["horizon_bars"].to_numpy(dtype=np.int64)
     rev_frac = ou_df["reversion_fraction"].to_numpy(dtype=np.float64)
 
@@ -316,7 +339,8 @@ def build_strategy_signals(
     fx_w = float(cfg.fx_reversion_weight) if signal_series is None else 0.0
     if fx_w > 0.0 and "fx_hat" in decomp.columns:
         fx_hat_ser = pd.to_numeric(decomp["fx_hat"], errors="coerce")
-        ou_fx = estimate_causal_ou_params(fx_hat_ser, bar_minutes=bar_minutes, cfg=cfg)
+        if ou_fx is None:
+            ou_fx = estimate_causal_ou_params(fx_hat_ser, bar_minutes=bar_minutes, cfg=cfg)
         fx_h = ou_fx["horizon_bars"].to_numpy(dtype=np.int64)
         fx_rev_frac = ou_fx["reversion_fraction"].to_numpy(dtype=np.float64)
         fx_phi_arr = ou_fx["ou_phi"].to_numpy(dtype=np.float64)
@@ -351,85 +375,78 @@ def build_strategy_signals(
     min_size = float(np.clip(cfg.min_trade_size, 0.0, 1.0))
 
     n = len(idx)
-    target_pos = np.zeros(n, dtype=np.float64)
-    unconstrained_target = np.zeros(n, dtype=np.float64)
-    entry_hurdle_bps = np.zeros(n, dtype=np.float64)
-    action = np.full(n, "Flat", dtype=object)
+    off = np.zeros(n, dtype=bool)
+    stress = stress_arr if cfg.use_regime_gate else off
+    se_widen = se_widen_arr if cfg.use_self_exciting_gate else off
+    riskoff = (depeg_arr if cfg.use_depeg_gate else off) | (se_riskoff_arr if cfg.use_self_exciting_gate else off)
 
+    # Regime-adjusted entry hurdle and size cap (applies to NEW entries / scale-ups;
+    # does NOT panic-liquidate existing non-depeg trades during brief vol spikes!)
+    size_cap = np.minimum(
+        np.where(stress, np.clip(cfg.stress_max_size, 0.0, 1.0), 1.0),
+        np.where(se_widen, np.clip(cfg.self_exciting_max_size, 0.0, 1.0), 1.0),
+    )
+    stress_mult = float(cfg.stress_entry_multiplier)
+    hurdle_mult = float(cfg.entry_cost_multiplier) * np.where(stress, stress_mult, 1.0) * np.where(se_widen, stress_mult, 1.0)
+    entry_hurdle_bps = hurdle_mult * crt_bps + float(cfg.edge_buffer_bps)
+
+    edge_bps = np.where(np.isfinite(expected_edge_bps), expected_edge_bps, 0.0)
+    phi_eff = np.where(np.isfinite(fx_phi_arr), fx_phi_arr, basis_phi_arr)
+    sigma_h_bps = _ou_horizon_sigma_bps(phi_eff, eff_h_bars, basis_vol_bps)
+    unconstrained_target = np.clip(edge_bps / (gamma * sigma_h_bps), -size_cap, size_cap)
+
+    # A flat account enters only if directional edge clears full round-trip hurdle + buffer
+    can_enter = (np.abs(edge_bps) > entry_hurdle_bps) & (np.abs(unconstrained_target) >= min_size)
+    can_scale_up = ~(stress | se_widen)
+    exit_edge_bps = -float(cfg.exit_edge_buffer_bps)
+
+    target_pos = [0.0] * n
+    action = ["Flat"] * n
     curr_pos = 0.0
     hold_bars = 0
 
-    for t in range(n):
-        riskoff_t = (cfg.use_depeg_gate and depeg_arr[t]) or (cfg.use_self_exciting_gate and se_riskoff_arr[t])
-        stress_t = cfg.use_regime_gate and stress_arr[t]
-        se_widen_t = cfg.use_self_exciting_gate and se_widen_arr[t]
-
-        # Regime-adjusted entry hurdle and size cap (applies to NEW entries / scale-ups;
-        # does NOT panic-liquidate existing non-depeg trades during brief vol spikes!)
-        size_cap = 1.0
-        hurdle_mult = float(cfg.entry_cost_multiplier)
-        if stress_t:
-            size_cap = min(size_cap, float(np.clip(cfg.stress_max_size, 0.0, 1.0)))
-            hurdle_mult *= float(cfg.stress_entry_multiplier)
-        if se_widen_t:
-            size_cap = min(size_cap, float(np.clip(cfg.self_exciting_max_size, 0.0, 1.0)))
-            hurdle_mult *= float(cfg.stress_entry_multiplier)
-
-        hurdle_t = hurdle_mult * crt_bps[t] + float(cfg.edge_buffer_bps)
-        entry_hurdle_bps[t] = hurdle_t
-
-        edge_t = expected_edge_bps[t]
-        if not math.isfinite(edge_t):
-            edge_t = 0.0
-
-        # Exact stationary OU conditional std over horizon H:
-        #   sigma_H = sigma_1 * sqrt((1 - phi^{2H}) / (1 - phi^2))
-        # Bounded by stationary variance (fixes random-walk sqrt(H) over-scaling bug!).
-        phi_eff = fx_phi_arr[t] if (fx_w > 0.0 and math.isfinite(fx_phi_arr[t])) else basis_phi_arr[t]
-        if math.isfinite(phi_eff) and 0.05 < phi_eff < 0.998:
-            ou_var_mult = (1.0 - (phi_eff ** (2.0 * max(float(eff_h_bars[t]), 1.0)))) / max(1.0 - phi_eff * phi_eff, 1e-4)
-            ou_std_mult = math.sqrt(max(ou_var_mult, 1.0))
-        else:
-            ou_std_mult = min(math.sqrt(max(float(eff_h_bars[t]), 1.0)), 6.0)
-        sigma_h = max(min(ou_std_mult, 8.0) * max(basis_vol_bps[t], 0.5), 2.0)
-        q_star = float(np.clip(edge_t / (gamma * sigma_h), -size_cap, size_cap))
-        unconstrained_target[t] = q_star
-
+    bars = zip(
+        riskoff.tolist(),
+        can_enter.tolist(),
+        can_scale_up.tolist(),
+        edge_bps.tolist(),
+        entry_hurdle_bps.tolist(),
+        unconstrained_target.tolist(),
+        strict=True,
+    )
+    for t, (riskoff_t, can_enter_t, can_scale_up_t, edge_t, hurdle_t, q_star) in enumerate(bars):
         if riskoff_t:
             curr_pos = 0.0
-            hold_bars = 0
-            target_pos[t] = 0.0
             action[t] = "Risk-Off"
-            continue
-
-        if curr_pos == 0.0:
-            # Flat -> Enter only if directional edge clears full round-trip hurdle + buffer
-            if abs(edge_t) > hurdle_t and abs(q_star) >= min_size:
+        elif curr_pos == 0.0:
+            if can_enter_t:
                 curr_pos = q_star
                 hold_bars = 1
                 action[t] = "Enter"
-            else:
-                curr_pos = 0.0
-                hold_bars = 0
-                action[t] = "Flat"
         else:
             side = 1.0 if curr_pos > 0.0 else -1.0
             aligned_edge = side * edge_t
 
-            # Exit on time stop or full convergence / sign reversal of expected edge
-            if hold_bars >= max_hold_bars or aligned_edge <= -float(cfg.exit_edge_buffer_bps):
-                curr_pos = 0.0
+            # A position that would be opened again at once starts a new holding period instead of
+            # paying a round trip to come back
+            if hold_bars >= max_hold_bars and can_enter_t and aligned_edge > 0.0:
                 hold_bars = 0
-                action[t] = "Flat"
+
+            # Exit on time stop or full convergence / sign reversal of expected edge
+            if hold_bars >= max_hold_bars or aligned_edge <= exit_edge_bps:
+                curr_pos = 0.0
             else:
                 # Transaction-cost-optimal hysteresis (Davis-Norman no-trade band):
                 # Hold position size constant during convergence (avoiding costly
                 # mid-trade scale-down/scale-up churn). Only scale UP in calm regimes
                 # if target jump exceeds deadband AND aligned edge clears full RT cost.
-                if not (stress_t or se_widen_t):
-                    desired = side * min(abs(q_star), size_cap) if (q_star * side > 0.0) else curr_pos
-                    if (abs(desired) - abs(curr_pos)) >= deadband and aligned_edge > hurdle_t:
-                        curr_pos = desired
+                if (
+                    can_scale_up_t
+                    and side * q_star > 0.0
+                    and abs(q_star) - abs(curr_pos) >= deadband
+                    and aligned_edge > hurdle_t
+                ):
+                    curr_pos = q_star
                 hold_bars += 1
                 action[t] = "Hold"
 
@@ -448,8 +465,66 @@ def build_strategy_signals(
             "round_trip_cost_bps": crt_bps,
             "entry_hurdle_bps": entry_hurdle_bps,
             "unconstrained_target": unconstrained_target,
-            "target_position": target_pos,
-            "action": action,
+            "target_position": np.array(target_pos, dtype=np.float64),
+            "action": np.array(action, dtype=object),
+        },
+        index=idx,
+    )
+
+
+def build_calibrated_edge_signals(
+    decomp: pd.DataFrame,
+    regimes: pd.DataFrame,
+    *,
+    one_way_cost_bps: pd.Series,
+    funding_diff_8h: pd.Series | None = None,
+    bar_freq: str | None = None,
+    cfg: CalibratedEdgeConfig | None = None,
+) -> pd.DataFrame:
+    """Trade full size when a fixed-weight forecast of the pair's gain exceeds its round-trip cost.
+
+        edge = fx_weight * EWMA(fx) + basis_weight * EWMA(p_raw - fx) + funding_weight * funding_diff
+
+    The weights say how much of each part a position earns over about three days: half of a
+    stablecoin deviation reverts, nearly all of the perpetual basis does, and the latest funding
+    differential persists for about two settlements. The position closes once the edge has crossed
+    zero by ``-exit_edge_bps``, and it stays flat while the depeg gate is on.
+    """
+    cfg = cfg or CalibratedEdgeConfig()
+    idx = decomp.index
+    halflife = max(1.0, cfg.smooth_halflife_minutes / infer_bar_minutes(idx, bar_freq=bar_freq))
+
+    # Spot USDCUSDT when available, otherwise the median spread of the other pairs
+    fx = decomp["fx_spot"].combine_first(decomp["fx_xsec"]).ffill()
+    fx_bps = (fx * 1e4).ewm(halflife=halflife, adjust=False).mean()
+    basis_bps = ((decomp["p_raw"] - fx) * 1e4).ewm(halflife=halflife, adjust=False).mean()
+    funding_bps = funding_diff_8h.reindex(idx).ffill().fillna(0.0) * 1e4 if funding_diff_8h is not None else 0.0
+    edge_bps = cfg.fx_weight * fx_bps + cfg.basis_weight * basis_bps + cfg.funding_weight * funding_bps
+    hurdle_bps = cfg.entry_cost_multiple * 2.0 * one_way_cost_bps.reindex(idx)
+    depeg = regimes["depeg_flag"].reindex(idx).fillna(False).astype(bool)
+
+    target_pos: list[float] = []
+    action: list[str] = []
+    curr = 0.0
+    for depeg_t, edge_t, hurdle_t in zip(depeg.tolist(), edge_bps.tolist(), hurdle_bps.tolist(), strict=True):
+        act = "Hold" if curr != 0.0 else "Flat"
+        if depeg_t:
+            curr, act = 0.0, "Risk-Off"
+        elif curr == 0.0:
+            # A missing edge or hurdle compares false, so the account stays flat
+            if abs(edge_t) > hurdle_t:
+                curr, act = math.copysign(1.0, edge_t), "Enter"
+        elif curr * edge_t <= cfg.exit_edge_bps:
+            curr, act = 0.0, "Flat"
+        target_pos.append(curr)
+        action.append(act)
+
+    return pd.DataFrame(
+        {
+            "expected_edge_bps": edge_bps,
+            "entry_hurdle_bps": hurdle_bps,
+            "target_position": np.array(target_pos, dtype=np.float64),
+            "action": np.array(action, dtype=object),
         },
         index=idx,
     )
@@ -477,18 +552,16 @@ def build_naive_signals(
     exit_thr = float(exit_bps)
 
     n = p_bps.size
-    pos = np.zeros(n, dtype=np.float64)
-    action = np.full(n, "Flat", dtype=object)
+    pos = [0.0] * n
+    action = ["Flat"] * n
     curr = 0.0
 
-    for t in range(n):
-        if depeg[t]:
+    for t, (val, depeg_t) in enumerate(zip(p_bps.tolist(), depeg.tolist(), strict=True)):
+        if depeg_t:
             curr = 0.0
-            pos[t] = 0.0
             action[t] = "Risk-Off"
             continue
 
-        val = p_bps[t]
         if not math.isfinite(val):
             pos[t] = curr
             action[t] = "Hold" if curr != 0.0 else "Flat"
@@ -501,14 +574,14 @@ def build_naive_signals(
             elif val < -entry:
                 curr = -1.0  # LongPremium
                 action[t] = "Enter"
-            else:
-                action[t] = "Flat"
         else:
             if (curr > 0.0 and val <= exit_thr) or (curr < 0.0 and val >= -exit_thr):
                 curr = 0.0
-                action[t] = "Flat"
             else:
                 action[t] = "Hold"
         pos[t] = curr
 
-    return pd.DataFrame({"target_position": pos, "action": action}, index=p_raw.index)
+    return pd.DataFrame(
+        {"target_position": np.array(pos, dtype=np.float64), "action": np.array(action, dtype=object)},
+        index=p_raw.index,
+    )

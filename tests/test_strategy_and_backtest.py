@@ -62,6 +62,43 @@ def test_estimate_causal_ou_params_rejects_negative_autocorrelation_bounce() -> 
     assert (post_warmup["reversion_fraction"] == 0.0).all()
 
 
+def test_near_unit_root_reversion_uses_the_estimated_persistence() -> None:
+    idx = pd.date_range("2024-01-01 00:05:00", periods=6000, freq="5min", tz="UTC")
+    walk = pd.Series(np.cumsum(np.random.default_rng(3).normal(0.0, 1e-5, size=len(idx))), index=idx)
+    trend = pd.Series(np.linspace(0.0, 0.01, len(idx)) ** 2, index=idx)  # explosive, so phi exceeds one
+    cfg = StrategyConfig(ou_window_hours=168.0)
+
+    for series in (walk, trend):
+        ou = estimate_causal_ou_params(series, bar_minutes=5.0, cfg=cfg)
+        near_unit_root = ou[ou["ou_phi"] >= cfg.ou_phi_max]
+        assert not near_unit_root.empty
+        expected = (1.0 - near_unit_root["ou_phi"].clip(upper=1.0) ** near_unit_root["horizon_bars"]).clip(0.0, 0.90)
+        np.testing.assert_allclose(near_unit_root["reversion_fraction"], expected, atol=1e-12)
+    assert (ou.loc[ou["ou_phi"] >= 1.0, "reversion_fraction"] == 0.0).all()
+
+
+def test_time_stop_keeps_a_position_that_would_be_opened_again_at_once() -> None:
+    n = 200
+    idx = pd.date_range("2024-01-01 00:05:00", periods=n, freq="5min", tz="UTC")
+    regimes = pd.DataFrame({"depeg_flag": False, "stress_flag": False}, index=idx)
+    cost = pd.Series(2.0, index=idx)
+    cfg = StrategyConfig(max_holding_hours=4.0, fx_reversion_weight=0.0, carry_weight=0.0)  # 48 bars
+
+    def run(basis: np.ndarray) -> pd.DataFrame:
+        decomp = pd.DataFrame({"basis_smooth": basis, "basis_vol": 1e-4}, index=idx)
+        warmup = pd.DataFrame({"ou_phi": np.nan, "horizon_bars": 576, "reversion_fraction": 0.75}, index=idx)
+        return build_strategy_signals(decomp, regimes, one_way_cost_bps=cost, bar_freq="5min", cfg=cfg, ou_basis=warmup)
+
+    wide = run(np.full(n, 20e-4))
+    assert (wide["target_position"] == wide["target_position"].iloc[0]).all()
+    assert (wide["action"] == "Enter").sum() == 1
+
+    # Once the edge no longer clears the entry hurdle, the stop still closes the position
+    faded = run(np.where(np.arange(n) < 10, 20e-4, 3e-4))
+    assert faded["target_position"].iloc[47] != 0.0
+    assert (faded["target_position"].iloc[48:] == 0.0).all()
+
+
 def test_build_strategy_signals_min_history_causality_deadband_and_depeg_flatten() -> None:
     ds = load_dataset(FIXTURE_PARQUET)
     prices = ds["prices"]
