@@ -244,3 +244,9 @@ python3 -m src.plots --tables-dir reports/tables --output-dir reports/figures
 - **Sample Length vs. Multiple-Testing Power**: 9 OOS months yields $SE(\text{SR}) \approx 0.58$; reaching 95% DSR confidence at $M = 36$ requires either 3+ years of cross-quote perpetual history (as USDC-margined liquidity matures) or a cross-sectional panel across `BTC`, `ETH`, `SOL`, and `BNB` rather than single-asset `BTC`.
 - **Execution Telemetry**: Binance `bookDepth` provides 30-second $\pm 1\%\text{..}\pm 5\%$ depth bands (not tick-level L2 order-book replay). Live deployment would calibrate maker fill probabilities and queue adverse selection directly against L2/L3 exchange feeds.
 - **Stablecoin Margin & Collateral Haircuts**: `backtest.py` supports explicit `usdc_collateral_weight` translation sensitivity; desks running USDC-margined inventory should include explicit cross-collateral conversion costs and borrow limits during depeg stress.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
