@@ -171,7 +171,7 @@ def estimate_causal_ou_params(
         ~np.isfinite(phi_arr),
         # Negative or near-zero autocorrelation: pure high-frequency bounce, not OU mean reversion
         phi_arr <= max(cfg.ou_phi_min, 0.0),
-        # Near unit-root drift: negligible expected mean reversion
+        # Near unit-root drift: little of the gap closes even over the longest horizon
         phi_arr >= cfg.ou_phi_max,
     ]
     phi_ou = np.where(np.logical_or.reduce(cases), 0.5, phi_arr)
@@ -181,7 +181,7 @@ def estimate_causal_ou_params(
     h_ou = np.clip(np.rint(2.0 * half_life), h_min, h_max)
     # np.float_power rounds like the scalar ** operator. np.power may not.
     rev_ou = np.clip(1.0 - np.float_power(phi_ou, h_ou), 0.0, 0.90)
-    rev_unit_root = max(0.0, 1.0 - (cfg.ou_phi_max ** h_max))
+    rev_unit_root = np.clip(1.0 - np.float_power(np.clip(phi_arr, 0.0, 1.0), h_max), 0.0, 0.90)
 
     return pd.DataFrame(
         {
@@ -414,6 +414,11 @@ def build_strategy_signals(
         else:
             side = 1.0 if curr_pos > 0.0 else -1.0
             aligned_edge = side * edge_t
+
+            # A position that would be opened again at once starts a new holding period instead of
+            # paying a round trip to come back
+            if hold_bars >= max_hold_bars and can_enter_t and aligned_edge > 0.0:
+                hold_bars = 0
 
             # Exit on time stop or full convergence / sign reversal of expected edge
             if hold_bars >= max_hold_bars or aligned_edge <= exit_edge_bps:

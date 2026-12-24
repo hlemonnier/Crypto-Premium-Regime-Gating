@@ -206,7 +206,7 @@ def test_strategy_signals_match_bar_by_bar_policy_with_and_without_shared_ou_est
             elif phi <= cfg.ou_phi_min:
                 horizon, reversion = 12, 0.0
             elif phi >= cfg.ou_phi_max:
-                horizon, reversion = 864, 1.0 - cfg.ou_phi_max**864
+                horizon, reversion = 864, min(1.0 - min(phi, 1.0) ** 864, 0.90)
             else:
                 horizon = min(max(round(2.0 * math.log(0.5) / math.log(phi)), 12), 864)
                 reversion = min(1.0 - phi**horizon, 0.90)
@@ -244,10 +244,13 @@ def test_strategy_signals_match_bar_by_bar_policy_with_and_without_shared_ou_est
         size = min(max(edge / sigma, -cap), cap)
 
         side = math.copysign(1.0, position)
+        qualifies = abs(edge) > hurdle and abs(size) >= cfg.min_trade_size
+        if held >= 48 and qualifies and side * edge > 0.0:
+            held = 0
         if depeg or regimes["self_exciting_riskoff"].iloc[t]:
             position, act = 0.0, "Risk-Off"
         elif position == 0.0:
-            act = "Enter" if abs(edge) > hurdle and abs(size) >= cfg.min_trade_size else "Flat"
+            act = "Enter" if qualifies else "Flat"
             position, held = (size, 1) if act == "Enter" else (0.0, 0)
         elif held >= 48 or side * edge <= 0.0:
             position, act = 0.0, "Flat"
