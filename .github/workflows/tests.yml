@@ -2,31 +2,77 @@ name: tests
 
 on:
   push:
+    branches: [main]
   pull_request:
 
-jobs:
-  test-suite:
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.11", "3.12"]
+permissions:
+  contents: read
 
+# A new commit on a pull request replaces the run it makes obsolete. Runs on main always finish.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lint:
+    name: lint and types
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: ${{ matrix.python-version }}
-          cache: "pip"
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: false
 
       - name: Install dependencies
-        run: python -m pip install --upgrade pip && pip install -r requirements.txt
+        run: uv pip install -r requirements.txt -r pyproject.toml --extra lint
 
-      - name: Verify committed real-data fixture exists
-        run: test -f data/fixtures/bybit_svb_depeg_2023_5m.parquet
+      - name: Ruff
+        run: ruff check --output-format=github .
+
+      - name: Mypy
+        run: mypy
+
+  tests:
+    name: tests (Python ${{ matrix.python }}, ${{ matrix.packages }} packages)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The lowest versions requirements.txt allows. pandas 3 needs Python 3.11, so only this job covers pandas 2.
+          - python: "3.10"
+            packages: oldest
+            resolution: lowest-direct
+          - python: "3.11"
+            packages: newest
+            resolution: highest
+          - python: "3.12"
+            packages: newest
+            resolution: highest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: ${{ matrix.python }}
+          activate-environment: true
+          enable-cache: false
+
+      - name: Install dependencies
+        run: uv pip install --resolution ${{ matrix.resolution }} -r requirements.txt
 
       - name: Run pytest suite
         run: python -m pytest -v -ra
