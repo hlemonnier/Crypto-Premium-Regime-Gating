@@ -11,11 +11,10 @@ Guarantees apples-to-apples, 100% tradeable PnL accounting across ALL variants:
   impact, and funding on ALL 4 legs.
 - Exact 8-hour funding-rate settlement cashflows when funding data is provided.
 - Strict execution latency modeling (`execution_delay_bars`: 0, 1, 2, 5 bars).
-- Unified cost accounting (zero 2x mismatch between strategy and backtest).
-- Fixed active-bar metrics including 100% of entry-bar costs, mathematically
-  exact active annualization sqrt(active_ratio * periods_per_year), exact
-  completed-trade holding duration, compounded equity & drawdown, and Lo (2002)
-  autocorrelation-adjusted Sharpe inference.
+- The same round-trip cost in the strategy and the backtest.
+- Active-bar metrics that include entry costs and annualize with
+  sqrt(active_ratio * periods_per_year), and Lo (2002) autocorrelation-adjusted
+  Sharpe inference.
 """
 
 from __future__ import annotations
@@ -338,7 +337,6 @@ def build_trade_log(
     fx_rate = pd.to_numeric(usdc_usdt_rate.reindex(idx), errors="coerce").ffill().clip(lower=0.1, upper=10.0)
     fx_ratio = _fx_ratio(fx_rate)
 
-    # Exact tradeable unit pair / 4-leg RV return
     unit_ret = _pair_usd_return(prices, cfg.target_asset, cfg.quote_a, cfg.quote_b, fx_rate)
     if track == "4leg_hedged_rv":
         hedge_ret = _pair_usd_return(prices, cfg.hedge_asset, cfg.quote_a, cfg.quote_b, fx_rate)
@@ -362,7 +360,6 @@ def build_trade_log(
     else:
         funding_pnl = pd.Series(0.0, index=idx, dtype="float64", name="funding_pnl")
 
-    # Exact unified transaction costs
     if one_way_cost_bps is None:
         c1_bps = compute_portfolio_one_way_cost_bps(prices, cfg)
     else:
@@ -373,7 +370,6 @@ def build_trade_log(
     costs = (turnover * (c1_bps * 1e-4)).rename("costs")
     net_pnl = (gross_pnl + funding_pnl - costs).rename("net_pnl")
 
-    # Compounded equity curve & exact percentage drawdown
     equity = (1.0 + net_pnl.clip(lower=-0.999999)).cumprod().rename("equity")
     running_peak = np.maximum(equity.cummax(), 1.0)
     drawdown = ((equity / running_peak) - 1.0).rename("drawdown")
@@ -446,7 +442,6 @@ def run_tradeable_backtest(
     active_ratio = float(active_mask.mean()) if len(active_mask) > 0 else 0.0
     net_active = net_pnl.loc[active_mask]
 
-    # Full-series Lo (2002) Sharpe & DSR inference
     lo_full = lo_sharpe_inference(net_pnl, periods_per_year=ppy)
     psr_full = probabilistic_sharpe_ratio(net_pnl, inference=lo_full)
     dsr_info = deflated_sharpe_ratio(net_pnl, n_trials=1, inference=lo_full)
@@ -459,7 +454,6 @@ def run_tradeable_backtest(
         sharpe_active_bar = 0.0
         sharpe_active_ann = 0.0
 
-    # Compounded total & annualized return, Calmar, Sortino, ES95
     cum_return = float(equity.iloc[-1] - 1.0) if not equity.empty else 0.0
     horizon_days = float(max((idx[-1] - idx[0]).total_seconds(), 0.0) / 86400.0) if len(idx) > 1 else 0.0
     years = max(horizon_days / 365.25, 1.0 / 365.25)
@@ -473,7 +467,6 @@ def run_tradeable_backtest(
     sortino_ann = float((net_pnl.mean() / down_std) * math.sqrt(ppy)) if down_std > 1e-15 else 0.0
     es95_bar_bps = float(expected_shortfall(net_pnl.to_numpy(dtype=np.float64), alpha=0.05) * 1e4)
 
-    # Flip rates
     pos_flip_rate = float(pos_exec.ne(pos_exec.shift(1)).iloc[1:].mean()) if len(pos_exec) > 1 else 0.0
     if action is not None and len(action) > 1:
         act = action.reindex(idx).astype(str)
@@ -481,7 +474,6 @@ def run_tradeable_backtest(
     else:
         decision_flip_rate = pos_flip_rate
 
-    # Exact trade-level stats
     n_trades = len(trades_df)
     if n_trades > 0:
         trade_win_rate = float((trades_df["net_pnl"] > 0.0).mean())

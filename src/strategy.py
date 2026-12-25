@@ -13,9 +13,8 @@ Economic formulation:
   isotonic regression on strictly matured historical trades with hard
   min_history enforcement (replacing biased np.maximum.accumulate).
 - Transaction-cost-aware Garleanu-Pedersen / Davis-Norman hysteresis deadband
-  separates {Enter, Hold, Flat, Risk-Off}, eliminating the legacy Widen
-  0.95 <-> 0.25 position sawtooth and matching round-trip cost accounting 1:1
-  with src/backtest.py.
+  separates {Enter, Hold, Flat, Risk-Off}, with the same round-trip cost as
+  src/backtest.py.
 """
 
 from __future__ import annotations
@@ -210,7 +209,7 @@ def _ou_horizon_sigma_bps(phi: np.ndarray, horizon_bars: np.ndarray, vol_bps: np
 
       sigma_H = sigma_1 * sqrt((1 - phi^{2H}) / (1 - phi^2))
 
-    Bounded by stationary variance (fixes random-walk sqrt(H) over-scaling bug!).
+    The multiplier on sigma_1 stays between 1 and 8.
     """
     h = np.maximum(horizon_bars, 1.0)
     mean_reverting = (phi > 0.05) & (phi < 0.998)
@@ -328,7 +327,6 @@ def build_strategy_signals(
     else:
         basis_rev_bps = disloc.to_numpy(dtype=np.float64) * rev_frac * 1e4
 
-    # Regime flags
     depeg_arr = regimes["depeg_flag"].reindex(idx).fillna(False).astype(bool).to_numpy()
     stress_arr = regimes["stress_flag"].reindex(idx).fillna(False).astype(bool).to_numpy()
     se_widen_arr = regimes.get("self_exciting_widen", pd.Series(False, index=idx)).reindex(idx).fillna(False).astype(bool).to_numpy()

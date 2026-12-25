@@ -1,7 +1,6 @@
 """Strictly causal 3-layer regime detection and self-excitation engine.
 
-Replaces pseudo-physics proxies and expanding-quantile thresholds with three
-calibrated, unit-invariant, prefix-invariant layers:
+Three calibrated, unit-invariant, prefix-invariant layers:
 
 1. Layer 1 — Zero-Lag Cross-Asset FX Depeg Gate:
    Physical basis-point circuit breaker on unsmoothed cross-asset FX proxy
@@ -657,10 +656,6 @@ def estimate_ingarch_causal(
         index=events.index,
     )
 
-
-# ---------------------------------------------------------------------------
-# Unified 3-Layer Regime Frame Builder
-# ---------------------------------------------------------------------------
 
 def build_regime_frame(
     decomp: pd.DataFrame,

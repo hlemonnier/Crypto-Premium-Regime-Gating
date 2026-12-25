@@ -1,8 +1,5 @@
 """Transparent microstructure transaction-cost and market-impact model.
 
-Replaces the circular, corrupted Binance bookDepth linear-interpolation curve with an
-explicit, unit-consistent economic cost model:
-
     one_way_leg_cost_bps(t) =
         fee_bps_per_leg
         + (half_spread_bps_per_leg + impact_k * sigma_bar_bps(t) * sqrt(Q / bar_adv_usd(t)))

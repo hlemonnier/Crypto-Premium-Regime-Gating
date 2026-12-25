@@ -172,7 +172,6 @@ def test_purged_walkforward_embargo_separation_and_zero_oos_leakage() -> None:
 
     wf_pert = run_purged_walkforward(prices_pert, **wf_kwargs)
 
-    # Fold 1 & Fold 2 selected parameters must be IDENTICAL (zero OOS peeking!)
     sel_cols = ["selected_entry_cost_mult", "selected_carry_weight", "selected_deadband", "selected_markov_prob", "train_sharpe_ann"]
     pd.testing.assert_frame_equal(
         wf_base["fold_metrics"][sel_cols],
@@ -180,7 +179,6 @@ def test_purged_walkforward_embargo_separation_and_zero_oos_leakage() -> None:
         atol=1e-12,
     )
 
-    # Fold 1 (June) OOS returns must be bit-for-bit identical
     june_mask = wf_base["stitched_returns"].index < pd.Timestamp("2024-07-01 00:00:00+00:00")
     np.testing.assert_allclose(
         wf_base["stitched_returns"].loc[june_mask, "upgraded_v2_wf_oos"].to_numpy(),
@@ -198,7 +196,6 @@ def test_pipeline_single_dataset_fixture_e2e_determinism_and_depeg_protection(tm
     r1 = run_single_dataset(FIXTURE_PARQUET, cfg, output_dir=out1, n_boot=100)
     r2 = run_single_dataset(FIXTURE_PARQUET, cfg, output_dir=out2, n_boot=100)
 
-    # Deterministic bit-for-bit metrics across repeated runs
     pd.testing.assert_frame_equal(r1["metrics"], r2["metrics"], atol=1e-12)
     pd.testing.assert_frame_equal(r1["bootstrap"], r2["bootstrap"], atol=1e-12)
 
