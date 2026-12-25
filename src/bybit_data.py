@@ -168,7 +168,6 @@ def build_bybit_spot_dataset(
     ffill_limit: int = 2,
     force: bool = False,
     export_fixture_5m_path: Path | None = None,
-    export_fixture_5m_meta_path: Path | None = None,
     fixture_start: date | None = None,
     fixture_end: date | None = None,
 ) -> Path:
@@ -205,11 +204,9 @@ def build_bybit_spot_dataset(
         start=start,
         end=end,
         cfg=ingest_cfg,
-        symbol_order=symbols,
     )
 
     out_dir = processed_root / dataset_id
-    out_dir.mkdir(parents=True, exist_ok=True)
     write_parquet(prices, out_dir / "prices.parquet")
 
     metadata: dict[str, Any] = {
@@ -245,7 +242,6 @@ def build_bybit_spot_dataset(
             start=fix_start,
             end=fix_end,
             cfg=fix_cfg,
-            symbol_order=symbols,
         )
         # Keep exact float64 OHLC prices; round noisy volume/quote_volume decimals for compact zstd size (<150 KB).
         fix_compact = fix_prices.copy()
@@ -271,10 +267,7 @@ def build_bybit_spot_dataset(
                 "compression_note": "Lossless float64 OHLC prices; volumes rounded (2 dec base, 0 dec quote) with zstd-19.",
             }
         )
-        meta_path = export_fixture_5m_meta_path or export_fixture_5m_path.with_name(
-            f"{export_fixture_5m_path.stem}_metadata.json"
-        )
-        write_json(fix_meta, meta_path)
+        write_json(fix_meta, export_fixture_5m_path.with_name(f"{export_fixture_5m_path.stem}_metadata.json"))
         print(f"[bybit] exported 5m fixture {export_fixture_5m_path} ({fix_size_kb:.1f} KB, rows={fix_compact.shape[0]})")
 
     return out_dir

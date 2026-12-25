@@ -60,7 +60,6 @@ def fetch_all_study_datasets(
             processed_root=processed_root,
             force=force,
             export_fixture_5m_path=fixture_dir / "bybit_svb_depeg_2023_5m.parquet",
-            export_fixture_5m_meta_path=fixture_dir / "bybit_svb_depeg_2023_5m_metadata.json",
             fixture_start=date(2023, 3, 10),
             fixture_end=date(2023, 3, 12),
         )
