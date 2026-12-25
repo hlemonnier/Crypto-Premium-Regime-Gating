@@ -23,12 +23,9 @@ PALETTE = {
     "navy": "#0F4C81",
     "navy_light": "#3B82B6",
     "slate": "#64748B",
-    "slate_light": "#CBD5E1",
     "crimson": "#C0392B",
-    "crimson_soft": "#FDECEC",
     "teal": "#0E7C7B",
     "amber": "#D97706",
-    "amber_soft": "#FEF3C7",
     "plum": "#6D28D9",
     "ink": "#1E293B",
     "muted": "#475569",
@@ -40,13 +37,12 @@ PALETTE = {
 @dataclass(frozen=True)
 class PlotStyle:
     dpi: int = 150
-    font_family: str = "DejaVu Sans"
 
 
-def _apply_style(style: PlotStyle) -> None:
+def _apply_style() -> None:
     plt.rcParams.update(
         {
-            "font.family": style.font_family,
+            "font.family": "DejaVu Sans",
             "font.size": 9.5,
             "axes.titlesize": 11.0,
             "axes.titleweight": "bold",
@@ -75,10 +71,9 @@ def _apply_style(style: PlotStyle) -> None:
     )
 
 
-def _despine(ax: plt.Axes, *, keep_right: bool = False) -> None:
+def _despine(ax: plt.Axes) -> None:
     ax.spines["top"].set_visible(False)
-    if not keep_right:
-        ax.spines["right"].set_visible(False)
+    ax.spines["right"].set_visible(False)
 
 
 def _shade_regime_spans(
@@ -120,13 +115,21 @@ def _format_time_axis(ax: plt.Axes, *, fmt: str = "%b %d", daily: bool = True) -
     ax.xaxis.set_major_formatter(mdates.DateFormatter(fmt))
 
 
+def _save(fig: plt.Figure, output_path: Path, style: PlotStyle, title: str, *, size: float, y: float) -> Path:
+    """Add the title, write the PNG and close the figure."""
+    fig.suptitle(title, fontsize=size, fontweight="bold", color=PALETTE["ink"], y=y)
+    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
+    plt.close(fig)
+    return output_path
+
+
 def plot_fig1_svb_depeg_decomposition(
     tables_dir: Path,
     output_path: Path,
     style: PlotStyle = PlotStyle(),
 ) -> Path:
     """Figure 1: SVB USDC depeg decomposition, causal circuit-breaker gating, and drawdown protection."""
-    _apply_style(style)
+    _apply_style()
     ts_path = tables_dir / "bybit_svb_depeg_2023_1m" / "timeseries.parquet"
     ab_path = tables_dir / "bybit_svb_depeg_2023_1m" / "ablation_metrics.csv"
     boot_path = tables_dir / "study_bootstrap_deltas.csv"
@@ -238,17 +241,8 @@ def plot_fig1_svb_depeg_decomposition(
     _format_time_axis(ax, fmt="%b %d\n00:00", daily=True)
     _despine(ax)
 
-    fig.suptitle(
-        "SVB Stablecoin Depeg (Mar 2023): Factor Decomposition & Causal Risk-Off Drawdown Control",
-        fontsize=12.8,
-        fontweight="bold",
-        color=PALETTE["ink"],
-        y=0.995,
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
-    plt.close(fig)
-    return output_path
+    title = "SVB Stablecoin Depeg (Mar 2023): Factor Decomposition & Causal Risk-Off Drawdown Control"
+    return _save(fig, output_path, style, title, size=12.8, y=0.995)
 
 
 def plot_fig2_walkforward_oos_equity(
@@ -257,7 +251,7 @@ def plot_fig2_walkforward_oos_equity(
     style: PlotStyle = PlotStyle(),
 ) -> Path:
     """Figure 2: 9-Month Purged & Embargoed Monthly Walk-Forward OOS Equity, Drawdown & Monthly Returns."""
-    _apply_style(style)
+    _apply_style()
     ret_path = tables_dir / "walkforward_oos_returns.parquet"
     folds_path = tables_dir / "walkforward_folds.csv"
     summary_path = tables_dir / "walkforward_oos_summary.csv"
@@ -397,17 +391,8 @@ def plot_fig2_walkforward_oos_equity(
     ax3.legend(loc="upper left", ncol=2)
     _despine(ax3)
 
-    fig.suptitle(
-        "Purged & Embargoed 9-Month Expanding-Window Walk-Forward Out-of-Sample Performance",
-        fontsize=12.6,
-        fontweight="bold",
-        color=PALETTE["ink"],
-        y=0.992,
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
-    plt.close(fig)
-    return output_path
+    title = "Purged & Embargoed 9-Month Expanding-Window Walk-Forward Out-of-Sample Performance"
+    return _save(fig, output_path, style, title, size=12.6, y=0.992)
 
 
 def plot_fig3_ablation_and_stress(
@@ -416,7 +401,7 @@ def plot_fig3_ablation_and_stress(
     style: PlotStyle = PlotStyle(),
 ) -> Path:
     """Figure 3: Compare the two-leg baseline, depeg gate alone and full v2."""
-    _apply_style(style)
+    _apply_style()
     ab_path = tables_dir / "study_ablation_metrics.csv"
     if not ab_path.exists():
         raise FileNotFoundError(f"Missing ablation table: {ab_path}")
@@ -480,22 +465,14 @@ def plot_fig3_ablation_and_stress(
     ]
     x_pos = np.arange(len(stress_bin))
     w = 0.20
-    nv_ret, v2_ret, nv_dd, v2_dd = [], [], [], []
-    nv_sr, v2_sr = [], []
-    for ds, _ in stress_bin:
-        sub = ab[ab["dataset_id"] == ds].set_index("variant")
-        nv_ret.append(float(sub.loc["01_naive_2leg", "cum_return_bps"]))
-        v2_ret.append(float(sub.loc["05_upgraded_v2", "cum_return_bps"]))
-        nv_dd.append(float(sub.loc["01_naive_2leg", "max_drawdown_bps"]))
-        v2_dd.append(float(sub.loc["05_upgraded_v2", "max_drawdown_bps"]))
-        nv_sr.append(float(sub.loc["01_naive_2leg", "sharpe_ann"]))
-        v2_sr.append(float(sub.loc["05_upgraded_v2", "sharpe_ann"]))
+    stress = ab.set_index(["variant", "dataset_id"])
+    naive, v2 = (stress.loc[name].loc[[ds for ds, _ in stress_bin]] for name in ("01_naive_2leg", "05_upgraded_v2"))
 
     ax_rt.axhline(0.0, color=PALETTE["zero"], lw=0.85)
-    b1 = ax_rt.bar(x_pos - 1.5 * w, nv_ret, w, color=PALETTE["slate"], alpha=0.82, label="Baseline return")
-    b2 = ax_rt.bar(x_pos - 0.5 * w, v2_ret, w, color=PALETTE["navy"], alpha=0.92, label="v2 return")
-    b3 = ax_rt.bar(x_pos + 0.5 * w, nv_dd, w, color="#FCA5A5", edgecolor=PALETTE["crimson"], lw=0.8, label="Baseline MaxDD")
-    b4 = ax_rt.bar(x_pos + 1.5 * w, v2_dd, w, color=PALETTE["teal"], alpha=0.82, label="v2 MaxDD")
+    b1 = ax_rt.bar(x_pos - 1.5 * w, naive["cum_return_bps"], w, color=PALETTE["slate"], alpha=0.82, label="Baseline return")
+    b2 = ax_rt.bar(x_pos - 0.5 * w, v2["cum_return_bps"], w, color=PALETTE["navy"], alpha=0.92, label="v2 return")
+    b3 = ax_rt.bar(x_pos + 0.5 * w, naive["max_drawdown_bps"], w, color="#FCA5A5", edgecolor=PALETTE["crimson"], lw=0.8, label="Baseline MaxDD")
+    b4 = ax_rt.bar(x_pos + 1.5 * w, v2["max_drawdown_bps"], w, color=PALETTE["teal"], alpha=0.82, label="v2 MaxDD")
 
     for bars, col in ((b1, PALETTE["muted"]), (b2, PALETTE["navy"]), (b3, PALETTE["crimson"]), (b4, PALETTE["teal"])):
         for bar in bars:
@@ -505,11 +482,11 @@ def plot_fig3_ablation_and_stress(
             ax_rt.text(bar.get_x() + bar.get_width() / 2, val + dy, f"{val:+.1f}", ha="center", va=va, fontsize=7.4, color=col, fontweight="bold")
 
     # Sharpe annotations at top of each episode group
-    for idx_ep in range(len(stress_bin)):
+    for x, (naive_sr, v2_sr) in enumerate(zip(naive["sharpe_ann"], v2["sharpe_ann"], strict=True)):
         ax_rt.text(
-            x_pos[idx_ep],
+            x,
             14.0,
-            f"Ann SR: {nv_sr[idx_ep]:+.2f} → {v2_sr[idx_ep]:+.2f}",
+            f"Ann SR: {naive_sr:+.2f} → {v2_sr:+.2f}",
             ha="center",
             va="bottom",
             fontsize=8.0,
@@ -546,17 +523,8 @@ def plot_fig3_ablation_and_stress(
     ax_rb.grid(axis="x", alpha=0.7)
     _despine(ax_rb)
 
-    fig.suptitle(
-        "Two-leg BTC spread across the full year and three stress episodes",
-        fontsize=12.6,
-        fontweight="bold",
-        color=PALETTE["ink"],
-        y=0.995,
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
-    plt.close(fig)
-    return output_path
+    title = "Two-leg BTC spread across the full year and three stress episodes"
+    return _save(fig, output_path, style, title, size=12.6, y=0.995)
 
 
 def plot_fig4_fee_latency_capacity(
@@ -565,7 +533,7 @@ def plot_fig4_fee_latency_capacity(
     style: PlotStyle = PlotStyle(),
 ) -> Path:
     """Figure 4: Fee Capacity Frontier and Execution Latency Decay (12m Binance USD-M 5m)."""
-    _apply_style(style)
+    _apply_style()
     fl_path = tables_dir / "fee_latency_sensitivity.csv"
     if not fl_path.exists():
         raise FileNotFoundError(f"Missing sensitivity table: {fl_path}")
@@ -633,12 +601,12 @@ def plot_fig4_fee_latency_capacity(
     # Right: Latency Decay curves
     ax2.axhline(0.0, color=PALETTE["zero"], lw=0.9)
     specs = [
-        ("upgraded_v2", 0.0, PALETTE["teal"], "-", "o", "v2 — 0 bps"),
-        ("upgraded_v2", 1.0, PALETTE["navy"], "-", "s", "v2 — 1 bp"),
-        ("upgraded_v2", 2.0, PALETTE["amber"], "-", "^", "v2 — 2 bps"),
-        ("naive_2leg", 1.0, PALETTE["slate"], "--", "D", "Baseline — 1 bp"),
+        ("upgraded_v2", 0.0, PALETTE["teal"], "-", "o", "v2 — 0 bps", 4),
+        ("upgraded_v2", 1.0, PALETTE["navy"], "-", "s", "v2 — 1 bp", -10),
+        ("upgraded_v2", 2.0, PALETTE["amber"], "-", "^", "v2 — 2 bps", -10),
+        ("naive_2leg", 1.0, PALETTE["slate"], "--", "D", "Baseline — 1 bp", 4),
     ]
-    for strat, fee_val, color, ls, mk, label in specs:
+    for strat, fee_val, color, ls, mk, label, end_dy in specs:
         sub = fl[(fl["strategy"] == strat) & (fl["fee_bps_per_leg"] == fee_val)].sort_values("delay_minutes")
         if sub.empty:
             continue
@@ -646,15 +614,8 @@ def plot_fig4_fee_latency_capacity(
         # Label endpoints cleanly without overlaps
         r0 = sub.iloc[0]
         r1 = sub.iloc[-1]
-        end_offsets = {
-            ("upgraded_v2", 0.0): (6, 4, "left"),
-            ("upgraded_v2", 2.0): (6, -10, "left"),
-            ("upgraded_v2", 1.0): (6, -10, "left"),
-            ("naive_2leg", 1.0): (6, 4, "left"),
-        }
-        dx1, dy1, ha1 = end_offsets.get((strat, fee_val), (6, 0, "left"))
         ax2.annotate(f"{r0['cum_return_bps']:+.1f}", xy=(r0["delay_minutes"], r0["cum_return_bps"]), xytext=(-6, 0), textcoords="offset points", fontsize=7.6, color=color, fontweight="bold", ha="right", va="center")
-        ax2.annotate(f"{r1['cum_return_bps']:+.1f}", xy=(r1["delay_minutes"], r1["cum_return_bps"]), xytext=(dx1, dy1), textcoords="offset points", fontsize=7.6, color=color, fontweight="bold", ha=ha1)
+        ax2.annotate(f"{r1['cum_return_bps']:+.1f}", xy=(r1["delay_minutes"], r1["cum_return_bps"]), xytext=(6, end_dy), textcoords="offset points", fontsize=7.6, color=color, fontweight="bold", ha="left")
 
     ax2.set_xticks([0, 5, 10, 25])
     ax2.set_xticklabels(["0m\n(0 bars)", "5m\n(1 bar)", "10m\n(2 bars)", "25m\n(5 bars)"])
@@ -667,17 +628,8 @@ def plot_fig4_fee_latency_capacity(
     ax2.legend(loc="upper right", fontsize=8.0)
     _despine(ax2)
 
-    fig.suptitle(
-        "Binance USD-M over 12 months including spread and market impact",
-        fontsize=12.5,
-        fontweight="bold",
-        color=PALETTE["ink"],
-        y=0.995,
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
-    plt.close(fig)
-    return output_path
+    title = "Binance USD-M over 12 months including spread and market impact"
+    return _save(fig, output_path, style, title, size=12.5, y=0.995)
 
 
 def plot_fig5_regime_diagnostics(
@@ -686,7 +638,7 @@ def plot_fig5_regime_diagnostics(
     style: PlotStyle = PlotStyle(),
 ) -> Path:
     """Figure 5: Multi-layer causal regime, self-excitation (Hawkes/INGARCH), and clean position trace on Yen Unwind 2024."""
-    _apply_style(style)
+    _apply_style()
     ts_path = tables_dir / "binance_yen_unwind_2024_1m" / "timeseries.parquet"
     ab_path = tables_dir / "binance_yen_unwind_2024_1m" / "ablation_metrics.csv"
     if not ts_path.exists():
@@ -788,17 +740,8 @@ def plot_fig5_regime_diagnostics(
     _format_time_axis(ax, fmt="%b %d\n00:00", daily=True)
     _despine(ax)
 
-    fig.suptitle(
-        "Regime Gating & Self-Excitation Diagnostics — August 2024 Yen Unwind (Binance USD-M 1m)",
-        fontsize=12.6,
-        fontweight="bold",
-        color=PALETTE["ink"],
-        y=0.995,
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
-    plt.close(fig)
-    return output_path
+    title = "Regime Gating & Self-Excitation Diagnostics — August 2024 Yen Unwind (Binance USD-M 1m)"
+    return _save(fig, output_path, style, title, size=12.6, y=0.995)
 
 
 def plot_fig6_holdout(
@@ -807,7 +750,7 @@ def plot_fig6_holdout(
     style: PlotStyle = PlotStyle(),
 ) -> Path:
     """Figure 6: Fixed rules after the development period, on BTC and on an equal-weight book of four pairs."""
-    _apply_style(style)
+    _apply_style()
     path = tables_dir / "holdout" / "daily_returns_bps.csv"
     if not path.exists():
         raise FileNotFoundError(f"Missing holdout table: {path}")
@@ -847,17 +790,8 @@ def plot_fig6_holdout(
         _despine(ax)
     axes[0].set_ylabel("Cumulative net return (bps)")
     axes[0].legend(loc="lower left")
-    fig.suptitle(
-        "March 2025 to November 2026, after the period used to choose every rule (5 min delay, 1 bp per leg per side)",
-        fontsize=12.0,
-        fontweight="bold",
-        color=PALETTE["ink"],
-        y=0.99,
-    )
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(output_path, dpi=style.dpi, pil_kwargs={"optimize": True, "compress_level": 9})
-    plt.close(fig)
-    return output_path
+    title = "March 2025 to November 2026, after the period used to choose every rule (5 min delay, 1 bp per leg per side)"
+    return _save(fig, output_path, style, title, size=12.0, y=0.99)
 
 
 def generate_all_figures(
