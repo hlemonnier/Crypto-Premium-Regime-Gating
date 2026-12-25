@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from src.decomposition import DecompositionConfig, decompose_premium
+from src.pipeline import load_dataset
 from src.regimes import (
     RegimeConfig,
     _hawkes_nll_and_grad,
@@ -20,7 +21,6 @@ from src.regimes import (
     fit_hawkes_bar_units,
     fit_ingarch,
 )
-from src.utils import load_dataset
 
 FIXTURE_PARQUET = Path("data/fixtures/bybit_svb_depeg_2023_5m.parquet")
 

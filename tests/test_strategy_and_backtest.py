@@ -16,6 +16,7 @@ from src.backtest import (
     run_tradeable_backtest,
 )
 from src.decomposition import DecompositionConfig, decompose_premium
+from src.pipeline import load_dataset
 from src.regimes import RegimeConfig, build_regime_frame
 from src.strategy import (
     StrategyConfig,
@@ -23,7 +24,6 @@ from src.strategy import (
     estimate_causal_ou_params,
     pava_isotonic_increasing,
 )
-from src.utils import load_dataset
 
 FIXTURE_PARQUET = Path("data/fixtures/bybit_svb_depeg_2023_5m.parquet")
 

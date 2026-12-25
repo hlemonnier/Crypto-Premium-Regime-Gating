@@ -1,10 +1,9 @@
-"""Shared utilities for timestamp parsing, symbol normalization, and dataset I/O."""
+"""Shared utilities for timestamp parsing and writing datasets."""
 
 from __future__ import annotations
 
 import json
-import re
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -102,58 +101,6 @@ def align_open_to_close_timestamp(open_ts: pd.Series | pd.DatetimeIndex, bar_fre
     return idx + delta
 
 
-def normalize_symbol(symbol: str) -> str:
-    """Strip separators and uppercase an instrument symbol."""
-    return re.sub(r"[^A-Z0-9]", "", str(symbol).upper())
-
-
-def parse_symbol(symbol: str) -> tuple[str, str, str] | None:
-    """Split a symbol into (asset, quote, suffix), e.g. 'BTCUSDC-PERP' -> ('BTC', 'USDC', 'PERP').
-
-    Returns None if no supported quote currency (USDC/USDT) is found with a non-empty asset root.
-    """
-    norm = normalize_symbol(symbol)
-    for quote in SUPPORTED_QUOTES:
-        idx = norm.find(quote)
-        if idx > 0:
-            return norm[:idx], quote, norm[idx + len(quote) :]
-    return None
-
-
-def resolve_table_path(directory: str | Path, stem: str) -> Path:
-    """Resolve `<directory>/<stem>.parquet` or fallback `<directory>/<stem>.csv`."""
-    base = Path(directory)
-    parquet_path = base / f"{stem}.parquet"
-    if parquet_path.exists():
-        return parquet_path
-    csv_path = base / f"{stem}.csv"
-    if csv_path.exists():
-        return csv_path
-    raise FileNotFoundError(f"Neither {parquet_path} nor {csv_path} exists.")
-
-
-def read_table(path: str | Path, *, parse_index_utc: bool = True) -> pd.DataFrame:
-    """Read a parquet or csv table with consistent UTC DatetimeIndex handling."""
-    file_path = Path(path)
-    if not file_path.exists():
-        raise FileNotFoundError(f"Table not found: {file_path}")
-    suffixes = {s.lower() for s in file_path.suffixes}
-    if ".parquet" in suffixes:
-        df = pd.read_parquet(file_path)
-    elif ".csv" in suffixes or ".gz" in suffixes:
-        df = pd.read_csv(file_path)
-    else:
-        raise ValueError(f"Unsupported table format: {file_path.name}")
-
-    if parse_index_utc:
-        if "timestamp_utc" in df.columns:
-            df = df.set_index("timestamp_utc")
-        if isinstance(df.index, pd.DatetimeIndex) or df.index.name == "timestamp_utc":
-            df.index = pd.DatetimeIndex(parse_timestamp_utc(pd.Series(df.index)), name="timestamp_utc")
-            df = df.sort_index()
-    return df
-
-
 def write_parquet(frame: pd.DataFrame, path: str | Path, *, compression: str = "zstd") -> Path:
     """Write a DataFrame to parquet (creating parent directories)."""
     dest = Path(path)
@@ -170,72 +117,6 @@ def write_json(payload: dict[str, Any], path: str | Path) -> Path:
         json.dump(payload, handle, indent=2, sort_keys=False)
         handle.write("\n")
     return dest
-
-
-def load_dataset(dataset_dir: str | Path) -> dict[str, Any]:
-    """Load a processed dataset directory conforming to the shared contract.
-
-    Returns a dict with keys: `prices`, `funding` (DataFrame or None),
-    `liquidity` (DataFrame or None), and `metadata` (dict).
-    """
-    root = Path(dataset_dir)
-    if root.is_file():
-        # Support passing a direct fixture parquet file (e.g. data/fixtures/...parquet)
-        prices = read_table(root, parse_index_utc=True)
-        meta_candidate = root.with_name(f"{root.stem}_metadata.json")
-        metadata = json.loads(meta_candidate.read_text(encoding="utf-8")) if meta_candidate.exists() else {}
-        return {
-            "prices": prices,
-            "funding": None,
-            "liquidity": None,
-            "metadata": metadata,
-        }
-
-    prices_path = resolve_table_path(root, "prices")
-    prices = read_table(prices_path, parse_index_utc=True)
-
-    funding: pd.DataFrame | None = None
-    for ext in (".parquet", ".csv"):
-        cand = root / f"funding{ext}"
-        if cand.exists():
-            funding = read_table(cand, parse_index_utc=True)
-            break
-
-    liquidity: pd.DataFrame | None = None
-    for ext in (".parquet", ".csv"):
-        cand = root / f"liquidity{ext}"
-        if cand.exists():
-            liquidity = read_table(cand, parse_index_utc=True)
-            break
-
-    meta_path = root / "metadata.json"
-    metadata = json.loads(meta_path.read_text(encoding="utf-8")) if meta_path.exists() else {}
-    return {
-        "prices": prices,
-        "funding": funding,
-        "liquidity": liquidity,
-        "metadata": metadata,
-    }
-
-
-def extract_close_matrix(prices: pd.DataFrame, *, assets: Iterable[str] | None = None) -> pd.DataFrame:
-    """Extract `<ASSET><QUOTE>` close-price columns from a wide OHLCV prices table."""
-    allowed = {a.upper() for a in assets} if assets is not None else None
-    cols: dict[str, pd.Series] = {}
-    for col in prices.columns:
-        if not col.endswith("_close"):
-            continue
-        sym = col[: -len("_close")]
-        if sym == "USDCUSDT":
-            continue
-        parsed = parse_symbol(sym)
-        if parsed is None:
-            continue
-        root, _, _ = parsed
-        if allowed is not None and root not in allowed:
-            continue
-        cols[sym] = pd.to_numeric(prices[col], errors="coerce")
-    return pd.DataFrame(cols, index=prices.index)
 
 
 def utc_now_iso() -> str:
