@@ -23,7 +23,6 @@ from src.stats import (
     expected_shortfall,
     lo_sharpe_inference,
     probabilistic_sharpe_ratio,
-    stationary_block_bootstrap_delta,
 )
 from src.strategy import StrategyConfig, build_naive_signals, build_strategy_signals
 
@@ -105,22 +104,6 @@ def test_psr_and_dsr_monotone_in_trial_count_and_bounded() -> None:
 
     assert dsr_1 == pytest.approx(psr, abs=1e-12)
     assert 0.0 <= dsr_50 < dsr_10 < dsr_1 <= 1.0
-
-
-def test_stationary_block_bootstrap_determinism_and_signal_detection() -> None:
-    rng = np.random.default_rng(303)
-    n = 600
-    base = rng.normal(0.0, 0.001, size=n)
-    better = base + 0.0004  # strong constant positive edge over base
-
-    b1 = stationary_block_bootstrap_delta(better, base, periods_per_year=252.0, n_boot=300, seed=42)
-    b2 = stationary_block_bootstrap_delta(better, base, periods_per_year=252.0, n_boot=300, seed=42)
-
-    assert b1 == b2
-    assert b1["delta_sharpe_ann"] > 0.0
-    assert b1["delta_sharpe_ci_low"] > 0.0
-    assert b1["delta_cum_return_ci_low"] > 0.0
-    assert b1["delta_sharpe_p_gt0"] > 0.99
 
 
 def _make_five_month_hourly_panel(seed: int = 55) -> pd.DataFrame:

@@ -20,8 +20,6 @@ import numpy as np
 import pandas as pd
 from scipy.stats import norm
 
-EULER_MASCHERONI = 0.5772156649015329
-
 
 def periods_per_year_from_freq(bar_freq: str) -> float:
     td = pd.to_timedelta(bar_freq)
@@ -34,18 +32,6 @@ def periods_per_year_from_freq(bar_freq: str) -> float:
 def _clean_returns(returns: pd.Series | np.ndarray) -> np.ndarray:
     arr = np.asarray(returns, dtype=np.float64)
     return arr[np.isfinite(arr)]
-
-
-def sample_sharpe(returns: pd.Series | np.ndarray, *, periods_per_year: float = 1.0) -> float:
-    """Sample Sharpe ratio using unbiased std (ddof=1)."""
-    r = _clean_returns(returns)
-    if r.size < 2:
-        return 0.0
-    std = float(np.std(r, ddof=1))
-    if not math.isfinite(std) or std <= 1e-15:
-        return 0.0
-    mean = float(np.mean(r))
-    return float((mean / std) * math.sqrt(max(periods_per_year, 1.0)))
 
 
 def _automatic_lag(n: int) -> int:
@@ -103,8 +89,6 @@ def lo_sharpe_inference(
             "t_stat_lo": 0.0,
             "p_value_lo": 1.0,
             "lrv_ratio": 1.0,
-            "skewness": 0.0,
-            "excess_kurtosis": 0.0,
         }
 
     mean = float(np.mean(r))
@@ -118,8 +102,6 @@ def lo_sharpe_inference(
             "t_stat_lo": 0.0,
             "p_value_lo": 1.0,
             "lrv_ratio": 1.0,
-            "skewness": 0.0,
-            "excess_kurtosis": 0.0,
         }
 
     sr_bar = mean / std
@@ -127,7 +109,6 @@ def lo_sharpe_inference(
     z = (r - mean) / std
     skew = float(np.mean(z ** 3))
     kurt = float(np.mean(z ** 4))  # raw kurtosis (3 for Gaussian)
-    excess_kurt = kurt - 3.0
 
     # Mertens (2002) non-normality factor * Lo (2002) Bartlett LRV ratio
     non_norm = max(1.0 - skew * sr_bar + ((kurt - 1.0) / 4.0) * (sr_bar * sr_bar), 0.1)
@@ -150,28 +131,23 @@ def lo_sharpe_inference(
         "t_stat_lo": float(t_stat),
         "p_value_lo": p_val,
         "lrv_ratio": float(lrv_ratio),
-        "skewness": float(skew),
-        "excess_kurtosis": float(excess_kurt),
     }
 
 
 def probabilistic_sharpe_ratio(
     returns: pd.Series | np.ndarray,
     *,
-    sr_benchmark_bar: float = 0.0,
-    max_lag: int | None = None,
     inference: dict[str, float] | None = None,
 ) -> float:
-    """Probabilistic Sharpe Ratio PSR(SR*) = P(true SR > SR*) with Lo + Mertens SE.
+    """Probabilistic Sharpe Ratio P(true SR > 0) with Lo + Mertens SE.
 
-    ``inference`` is an optional lo_sharpe_inference result for the same returns and lag.
+    ``inference`` is an optional lo_sharpe_inference result for the same returns.
     """
-    inf = inference or lo_sharpe_inference(returns, periods_per_year=1.0, max_lag=max_lag)
+    inf = inference or lo_sharpe_inference(returns, periods_per_year=1.0)
     se = inf["se_sharpe_bar"]
     if not math.isfinite(se) or se <= 1e-15:
         return 0.5
-    z_score = (inf["sharpe_bar"] - float(sr_benchmark_bar)) / se
-    return float(norm.cdf(z_score))
+    return float(norm.cdf(inf["sharpe_bar"] / se))
 
 
 def deflated_sharpe_ratio(
@@ -179,7 +155,6 @@ def deflated_sharpe_ratio(
     *,
     n_trials: int,
     trial_sr_std_bar: float | None = None,
-    max_lag: int | None = None,
     inference: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014) adjusting for M trials.
@@ -187,13 +162,13 @@ def deflated_sharpe_ratio(
     Computes the expected maximum Sharpe under the zero-alpha null across
     ``n_trials`` independent strategy trials and evaluates PSR against that
     haircut threshold. ``inference`` is an optional lo_sharpe_inference result
-    for the same returns and lag.
+    for the same returns.
     """
     m = max(1, int(n_trials))
-    inf = inference or lo_sharpe_inference(returns, periods_per_year=1.0, max_lag=max_lag)
+    inf = inference or lo_sharpe_inference(returns, periods_per_year=1.0)
     se_bar = inf["se_sharpe_bar"]
     if not math.isfinite(se_bar) or se_bar <= 1e-15:
-        return {"dsr": 0.5, "sr0_haircut_bar": 0.0, "n_trials": float(m)}
+        return {"dsr": 0.5, "n_trials": float(m)}
 
     if m == 1:
         sr0_bar = 0.0
@@ -201,12 +176,11 @@ def deflated_sharpe_ratio(
         sigma_trials = float(trial_sr_std_bar) if (trial_sr_std_bar is not None and trial_sr_std_bar > 0) else se_bar
         z1 = float(norm.ppf(1.0 - 1.0 / m))
         z2 = float(norm.ppf(1.0 - 1.0 / (m * math.e)))
-        sr0_bar = sigma_trials * ((1.0 - EULER_MASCHERONI) * z1 + EULER_MASCHERONI * z2)
+        sr0_bar = sigma_trials * ((1.0 - np.euler_gamma) * z1 + np.euler_gamma * z2)
 
     dsr = float(norm.cdf((inf["sharpe_bar"] - sr0_bar) / se_bar))
     return {
         "dsr": dsr,
-        "sr0_haircut_bar": float(sr0_bar),
         "n_trials": float(m),
     }
 
@@ -281,42 +255,21 @@ def _path_statistics(r: np.ndarray, ann: float) -> tuple[float, float, float, fl
     return sharpe, float(equity[-1]), _max_drawdown(equity), _lower_tail_mean(r, 0.05)
 
 
-def stationary_block_bootstrap_delta(
-    returns_a: pd.Series | np.ndarray,
-    returns_b: pd.Series | np.ndarray,
-    *,
-    periods_per_year: float,
-    n_boot: int = 1000,
-    avg_block_len: int | None = None,
-    seed: int = 42,
-) -> dict[str, float]:
-    """Politis & Romano (1994) paired stationary block bootstrap for (A - B) deltas.
-
-    Preserves both serial autocorrelation (via geometric random block lengths)
-    and contemporaneous cross-strategy correlation (via paired resampling).
-    Annual Sharpe ratios are scaled like lo_sharpe_inference, with each
-    series' own observed long-run variance ratio.
-    """
-    return stationary_block_bootstrap_deltas(
-        returns_a,
-        {"b": returns_b},
-        periods_per_year=periods_per_year,
-        n_boot=n_boot,
-        avg_block_len=avg_block_len,
-        seed=seed,
-    )["b"]
-
-
 def stationary_block_bootstrap_deltas(
     returns_a: pd.Series | np.ndarray,
     benchmarks: Mapping[str, pd.Series | np.ndarray],
     *,
     periods_per_year: float,
+    avg_block_len: int,
     n_boot: int = 1000,
-    avg_block_len: int | None = None,
     seed: int = 42,
 ) -> dict[str, dict[str, float]]:
-    """stationary_block_bootstrap_delta of A against several benchmarks on the same resampled paths.
+    """Politis & Romano (1994) paired stationary block bootstrap for the deltas of A against each benchmark.
+
+    Preserves both serial autocorrelation (via geometric random block lengths) and contemporaneous
+    cross-strategy correlation (all series are resampled along the same paths).
+    Annual Sharpe ratios are scaled like lo_sharpe_inference, with each
+    series' own observed long-run variance ratio.
 
     Bars where any of the series is missing are dropped for all of them.
     """
@@ -343,14 +296,13 @@ def stationary_block_bootstrap_deltas(
         }
         return {name: dict(too_short) for name in benchmarks}
 
-    block_len = int(avg_block_len) if avg_block_len is not None else max(6, round(n ** (1.0 / 3.0)))
     # Resampled paths break the serial dependence at block edges, so the observed ratio scales them all
     lag = max(_automatic_lag(n), round(periods_per_year / 365.25))
     ann = [math.sqrt(max(periods_per_year, 1.0) / newey_west_lrv_ratio(r, max_lag=lag)) for r in series]
 
     observed = np.array([_path_statistics(r, scale) for r, scale in zip(series, ann, strict=True)])
     resampled = np.empty((n_boot, *observed.shape), dtype=np.float64)
-    for k, path in enumerate(_stationary_bootstrap_paths(n, block_len=block_len, n_boot=n_boot, seed=seed)):
+    for k, path in enumerate(_stationary_bootstrap_paths(n, block_len=int(avg_block_len), n_boot=n_boot, seed=seed)):
         for j, r in enumerate(series):
             resampled[k, j] = _path_statistics(r[path], ann[j])
 
