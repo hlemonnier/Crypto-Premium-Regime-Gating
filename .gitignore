@@ -20,13 +20,8 @@ dist/
 # Raw & processed market data (keep compact committed fixtures)
 data/raw/
 data/processed/
-!data/fixtures/
-!data/fixtures/**
 
 # Ad-hoc experiment runs & heavy timeseries parquets (keep curated CSVs, JSON & PNGs)
 reports/runs/
 reports/episodes/
 reports/tables/**/*.parquet
-reports/tables/*.parquet
-!reports/figures/
-!reports/tables/

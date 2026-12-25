@@ -1,7 +1,3 @@
-project:
-  name: Crypto-Premium-Regime-Gating
-  version: "2.0"
-
 data:
   default_dataset: data/fixtures/bybit_svb_depeg_2023_5m.parquet
   target_asset: BTC
@@ -86,9 +82,6 @@ strategy:
   stress_entry_multiplier: 1.75
   stress_max_size: 0.50
   self_exciting_max_size: 0.50
-  use_regime_gate: true
-  use_depeg_gate: true
-  use_self_exciting_gate: false
   max_holding_hours: 120.0
 
 # Fixed-weight rule, chosen on March 2024 to February 2025
@@ -101,7 +94,6 @@ calibrated_edge:
   exit_edge_bps: -1.5
 
 backtest:
-  track: 2leg_direct # 2leg_direct | 4leg_hedged_rv
   hedge_asset: ETH
   hedge_weight: 1.0
   execution_delay_bars: 1
@@ -142,4 +134,3 @@ holdout:
 
 outputs:
   tables_dir: reports/tables
-  figures_dir: reports/figures

@@ -268,7 +268,6 @@ def run_full_study(
     se_summary: dict[str, Any] = {}
     wf_res: dict[str, Any] = {}
     sens_df = pd.DataFrame()
-    primary_logs: dict[str, pd.DataFrame] = {}
 
     for ds_path in dataset_paths:
         ds = load_dataset(ds_path)
@@ -290,15 +289,9 @@ def run_full_study(
         met.insert(0, "dataset_id", ds_id)
         all_metrics.append(met)
 
-        if not res["attribution"].empty:
-            attr = res["attribution"].copy()
-            attr.insert(0, "dataset_id", ds_id)
-            all_attr.append(attr)
-
-        if not res["bootstrap"].empty:
-            bt = res["bootstrap"].copy()
-            bt.insert(0, "dataset_id", ds_id)
-            all_boot.append(bt)
+        for table, frames in ((res["attribution"], all_attr), (res["bootstrap"], all_boot)):
+            table.insert(0, "dataset_id", ds_id)
+            frames.append(table)
 
         se_summary[ds_id] = res["self_excitation_diagnostics"]
 
@@ -306,7 +299,7 @@ def run_full_study(
         ds_out = out / ds_id
         ds_out.mkdir(parents=True, exist_ok=True)
         res["metrics"].to_csv(ds_out / "ablation_metrics.csv", index=False)
-        equity_frame = pd.DataFrame(
+        plot_frame = pd.DataFrame(
             {
                 "p_raw_bps": res["decomp"]["p_raw"] * 1e4,
                 "fx_xsec_bps": res["decomp"]["fx_xsec"] * 1e4,
@@ -331,7 +324,6 @@ def run_full_study(
             },
             index=ds["prices"].index,
         )
-        plot_frame = equity_frame
         if len(plot_frame) > 20_000:
             agg_map = dict.fromkeys(plot_frame.columns, "last")
             for max_col in ("depeg_flag", "vol_ratio", "stress_prob", "cusum_var", "ingarch_n", "hawkes_n"):
@@ -342,7 +334,6 @@ def run_full_study(
                     agg_map[min_col] = "min"
             plot_frame = plot_frame.resample("1h").agg(agg_map).dropna(how="all")
         _write_compact_parquet(plot_frame, ds_out / "timeseries.parquet")
-        primary_logs[ds_id] = equity_frame
 
         # Run purged walk-forward + full fee/latency capacity surface on the continuous 12m dataset
         if ds_id == "binance_usdm_2024_2025_5m":
@@ -385,8 +376,8 @@ def run_full_study(
             sens_df.to_csv(out / "fee_latency_sensitivity.csv", index=False)
 
     metrics_all = pd.concat(all_metrics, ignore_index=True)
-    attr_all = pd.concat(all_attr, ignore_index=True) if all_attr else pd.DataFrame()
-    boot_all = pd.concat(all_boot, ignore_index=True) if all_boot else pd.DataFrame()
+    attr_all = pd.concat(all_attr, ignore_index=True)
+    boot_all = pd.concat(all_boot, ignore_index=True)
 
     metrics_all.to_csv(out / "study_ablation_metrics.csv", index=False)
     attr_all.to_csv(out / "study_regime_attribution.csv", index=False)
@@ -505,19 +496,17 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     config = load_config(args.config)
+    out_dir = args.output_dir or config.get("outputs", {}).get("tables_dir", "reports/tables")
     if args.study:
-        out_dir = args.output_dir or config.get("outputs", {}).get("tables_dir", "reports/tables")
         run_full_study(config, data_root=args.data_root, output_dir=out_dir, n_boot=args.n_boot)
         return
 
     if args.holdout:
-        out_dir = args.output_dir or config.get("outputs", {}).get("tables_dir", "reports/tables")
         dataset_path = Path(args.data_root) / "binance_usdm_2024_2026_5m"
         run_holdout_study(config, dataset_path=dataset_path, output_dir=out_dir, n_boot=args.n_boot)
         return
 
     dataset = args.dataset or config.get("data", {}).get("default_dataset", "data/fixtures/bybit_svb_depeg_2023_5m.parquet")
-    out_dir = args.output_dir or config.get("outputs", {}).get("tables_dir", "reports/tables")
     res = run_single_dataset(dataset, config, output_dir=out_dir, n_boot=args.n_boot)
     cols = ["variant", "track", "cum_return_bps", "sharpe_ann", "t_stat_lo", "max_drawdown_bps", "n_trades", "turnover"]
     disp = res["metrics"][[c for c in cols if c in res["metrics"].columns]]
