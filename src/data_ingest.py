@@ -237,17 +237,14 @@ def build_wide_prices_panel(
     start: date,
     end: date,
     cfg: IngestConfig,
-    symbol_order: Sequence[str] | None = None,
 ) -> tuple[pd.DataFrame, dict[str, float]]:
     """Build a uniform bar-close wide OHLCV DataFrame matching the shared data contract."""
     grid = build_uniform_close_grid(start, end, cfg.bar_freq)
-    ordered_symbols = list(symbol_order) if symbol_order is not None else sorted(symbol_frames.keys())
 
     parts: list[pd.DataFrame] = []
     missing_ratios: dict[str, float] = {}
-    for symbol in ordered_symbols:
-        raw_sym = symbol_frames.get(symbol)
-        if raw_sym is None or raw_sym.empty:
+    for symbol, raw_sym in symbol_frames.items():
+        if raw_sym.empty:
             continue
         clean = sanitize_ohlcv_causal(raw_sym, cfg)
         resampled, miss_ratio = resample_ohlcv_bar_close(

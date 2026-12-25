@@ -23,11 +23,7 @@ from src.regimes import (
     _online_markov_stress_filter,
     build_regime_frame,
 )
-from src.stats import (
-    newey_west_lrv_ratio,
-    stationary_block_bootstrap_delta,
-    stationary_block_bootstrap_deltas,
-)
+from src.stats import newey_west_lrv_ratio, stationary_block_bootstrap_deltas
 from src.strategy import (
     StrategyConfig,
     build_strategy_signals,
@@ -216,6 +212,7 @@ def test_strategy_signals_match_bar_by_bar_policy_with_and_without_shared_ou_est
         assert ou[name]["horizon_bars"].tolist() == want_horizon
         np.testing.assert_allclose(ou[name]["reversion_fraction"], want_reversion, rtol=1e-12)
     assert (ou["basis_smooth"]["ou_phi"] <= cfg.ou_phi_min).any()
+    assert (ou["fx_hat"]["ou_phi"] >= 1.0).any()
 
     pay = cost.ffill().fillna(2.5)
     position, held = 0.0, 0
@@ -361,7 +358,7 @@ def test_bootstrap_matches_direct_resampling_with_the_same_random_stream() -> No
         draws[k] = statistics(a[keep][path], ratio_a) - statistics(b[keep][path], ratio_b)
 
     kwargs: dict[str, Any] = {"periods_per_year": 252.0, "n_boot": n_boot, "avg_block_len": block, "seed": seed}
-    got = stationary_block_bootstrap_delta(a, b, **kwargs)
+    got = stationary_block_bootstrap_deltas(a, {"b": b}, **kwargs)["b"]
     observed = statistics(a[keep], ratio_a) - statistics(b[keep], ratio_b)
     names = ("delta_sharpe_ann", "delta_cum_return", "delta_max_dd", "delta_es95_bps")
     np.testing.assert_allclose([got[name] for name in names], observed, rtol=1e-10)
@@ -374,4 +371,4 @@ def test_bootstrap_matches_direct_resampling_with_the_same_random_stream() -> No
     c = np.where(np.isfinite(a), b, np.nan)
     shared = stationary_block_bootstrap_deltas(a, {"b": b, "c": c}, **kwargs)
     assert shared["b"] == got
-    assert shared["c"] == stationary_block_bootstrap_delta(a, c, **kwargs)
+    assert shared["c"] == stationary_block_bootstrap_deltas(a, {"c": c}, **kwargs)["c"]

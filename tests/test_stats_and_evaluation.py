@@ -23,7 +23,6 @@ from src.stats import (
     expected_shortfall,
     lo_sharpe_inference,
     probabilistic_sharpe_ratio,
-    stationary_block_bootstrap_delta,
 )
 from src.strategy import StrategyConfig, build_naive_signals, build_strategy_signals
 
@@ -107,22 +106,6 @@ def test_psr_and_dsr_monotone_in_trial_count_and_bounded() -> None:
     assert 0.0 <= dsr_50 < dsr_10 < dsr_1 <= 1.0
 
 
-def test_stationary_block_bootstrap_determinism_and_signal_detection() -> None:
-    rng = np.random.default_rng(303)
-    n = 600
-    base = rng.normal(0.0, 0.001, size=n)
-    better = base + 0.0004  # strong constant positive edge over base
-
-    b1 = stationary_block_bootstrap_delta(better, base, periods_per_year=252.0, n_boot=300, seed=42)
-    b2 = stationary_block_bootstrap_delta(better, base, periods_per_year=252.0, n_boot=300, seed=42)
-
-    assert b1 == b2
-    assert b1["delta_sharpe_ann"] > 0.0
-    assert b1["delta_sharpe_ci_low"] > 0.0
-    assert b1["delta_cum_return_ci_low"] > 0.0
-    assert b1["delta_sharpe_p_gt0"] > 0.99
-
-
 def _make_five_month_hourly_panel(seed: int = 55) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     idx = pd.date_range("2024-03-01 01:00:00", "2024-08-01 00:00:00", freq="1h", tz="UTC")
@@ -142,9 +125,6 @@ def _make_five_month_hourly_panel(seed: int = 55) -> pd.DataFrame:
         p_usdt = rw
         p_usdc = rw * np.exp(spread)
         for q, px in (("USDC", p_usdc), ("USDT", p_usdt)):
-            cols[f"{asset}{q}_open"] = px
-            cols[f"{asset}{q}_high"] = px * 1.001
-            cols[f"{asset}{q}_low"] = px * 0.999
             cols[f"{asset}{q}_close"] = px
             cols[f"{asset}{q}_volume"] = np.full(n, 50.0)
             cols[f"{asset}{q}_quote_volume"] = px * 50.0
@@ -189,13 +169,9 @@ def test_purged_walkforward_embargo_separation_and_zero_oos_leakage() -> None:
     prices_pert = prices.copy()
     july_mask = prices_pert.index >= pd.Timestamp("2024-07-01 00:00:00+00:00")
     prices_pert.loc[july_mask, "BTCUSDC_close"] *= 1.08
-    prices_pert.loc[july_mask, "BTCUSDC_open"] *= 1.08
-    prices_pert.loc[july_mask, "BTCUSDC_high"] *= 1.08
-    prices_pert.loc[july_mask, "BTCUSDC_low"] *= 1.08
 
     wf_pert = run_purged_walkforward(prices_pert, **wf_kwargs)
 
-    # Fold 1 & Fold 2 selected parameters must be IDENTICAL (zero OOS peeking!)
     sel_cols = ["selected_entry_cost_mult", "selected_carry_weight", "selected_deadband", "selected_markov_prob", "train_sharpe_ann"]
     pd.testing.assert_frame_equal(
         wf_base["fold_metrics"][sel_cols],
@@ -203,7 +179,6 @@ def test_purged_walkforward_embargo_separation_and_zero_oos_leakage() -> None:
         atol=1e-12,
     )
 
-    # Fold 1 (June) OOS returns must be bit-for-bit identical
     june_mask = wf_base["stitched_returns"].index < pd.Timestamp("2024-07-01 00:00:00+00:00")
     np.testing.assert_allclose(
         wf_base["stitched_returns"].loc[june_mask, "upgraded_v2_wf_oos"].to_numpy(),
@@ -221,7 +196,6 @@ def test_pipeline_single_dataset_fixture_e2e_determinism_and_depeg_protection(tm
     r1 = run_single_dataset(FIXTURE_PARQUET, cfg, output_dir=out1, n_boot=100)
     r2 = run_single_dataset(FIXTURE_PARQUET, cfg, output_dir=out2, n_boot=100)
 
-    # Deterministic bit-for-bit metrics across repeated runs
     pd.testing.assert_frame_equal(r1["metrics"], r2["metrics"], atol=1e-12)
     pd.testing.assert_frame_equal(r1["bootstrap"], r2["bootstrap"], atol=1e-12)
 

@@ -127,8 +127,6 @@ def download_file_cached(
                 stream=True,
                 headers={"User-Agent": "Mozilla/5.0"},
             ) as resp:
-                if resp.status_code == 404:
-                    resp.raise_for_status()
                 if resp.status_code in {429, 500, 502, 503, 504}:
                     raise requests.HTTPError(f"Transient HTTP {resp.status_code} for {url}", response=resp)
                 resp.raise_for_status()
@@ -138,16 +136,11 @@ def download_file_cached(
                             handle.write(chunk)
             tmp_path.replace(destination)
             return destination, True
-        except requests.HTTPError as exc:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-            if exc.response is not None and exc.response.status_code == 404:
-                raise
-            last_exc = exc
         except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            if isinstance(exc, requests.HTTPError) and exc.response is not None and exc.response.status_code == 404:
+                raise
             logger.debug("Download attempt %d failed for %s", attempt + 1, destination.name, exc_info=True)
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
             last_exc = exc
 
         if attempt < max_retries - 1:
@@ -459,11 +452,9 @@ def build_binance_usdm_dataset(
         start=start,
         end=end,
         cfg=ingest_cfg,
-        symbol_order=ordered_syms,
     )
 
     out_dir = processed_root / dataset_id
-    out_dir.mkdir(parents=True, exist_ok=True)
     write_parquet(prices, out_dir / "prices.parquet")
 
     # Assemble funding.parquet aligned to exact 8h settlement timestamps within [start_close, end_close]

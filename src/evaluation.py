@@ -47,9 +47,6 @@ from src.strategy import (
     estimate_causal_ou_params,
 )
 
-# ---------------------------------------------------------------------------
-# Faithful Legacy v1 Benchmark (Original Repo Logic, Honest Tradeable Accounting)
-# ---------------------------------------------------------------------------
 
 def build_legacy_v1_signals(
     decomp: pd.DataFrame,
@@ -144,10 +141,6 @@ def build_legacy_v1_signals(
     return pd.DataFrame({"target_position": pos, "action": action}, index=idx)
 
 
-# ---------------------------------------------------------------------------
-# Regime-Conditioned Attribution
-# ---------------------------------------------------------------------------
-
 def compute_regime_attribution(
     trade_log: pd.DataFrame,
     regime: pd.Series,
@@ -193,10 +186,6 @@ def _bootstrap_block_bars(n_bars: int, bar_minutes: float, cfg: StrategyConfig) 
     holding_bars = round((cfg.max_holding_hours * 60.0) / max(bar_minutes, 1e-6))
     return max(1, min(holding_bars, n_bars // 10))
 
-
-# ---------------------------------------------------------------------------
-# Clean Ablation Waterfall + Before-vs-After Comparison
-# ---------------------------------------------------------------------------
 
 def run_ablation_and_benchmarks(
     prices: pd.DataFrame,
@@ -342,26 +331,22 @@ def run_ablation_and_benchmarks(
         )
         variants["07_hedged_4leg_rv"] = (sig_4leg, bt_4leg, c1_4leg)
 
-    # Execute backtests across all variants
     metric_rows: list[dict[str, Any]] = []
     logs: dict[str, pd.DataFrame] = {}
-    trades: dict[str, pd.DataFrame] = {}
     attribution_frames: list[pd.DataFrame] = []
 
     for name, (sig_df, bt_cfg, c1_ser) in variants.items():
-        tlog, tdf, met = run_tradeable_backtest(
+        tlog, _, met = run_tradeable_backtest(
             prices,
             sig_df["target_position"],
             usdc_usdt_rate=decomp["usdc_usdt_rate"],
             cfg=bt_cfg,
             funding=funding,
-            liquidity=liquidity,
             one_way_cost_bps=c1_ser,
             action=sig_df.get("action"),
             bar_freq=freq_str,
         )
         logs[name] = tlog
-        trades[name] = tdf
         metric_rows.append({"variant": name, **met})
         if name in {"00_legacy_v1_honest", "01_naive_2leg", "05_upgraded_v2", "07_hedged_4leg_rv"}:
             attribution_frames.append(compute_regime_attribution(tlog, regimes["regime"], variant_name=name))
@@ -382,7 +367,6 @@ def run_ablation_and_benchmarks(
     boot_rows = [{"comparison": f"05_upgraded_v2_vs_{name}", **delta} for name, delta in deltas.items()]
     bootstrap_df = pd.DataFrame(boot_rows)
 
-    # Self-excitation convergence diagnostics (proving Hawkes + INGARCH actually work cleanly!)
     se_diag = {
         "shock_event_count": int(regimes["shock_event"].sum()),
         "shock_event_rate": float(regimes["shock_event"].mean()),
@@ -402,16 +386,11 @@ def run_ablation_and_benchmarks(
         "signals_v2": sig_v2,
         "metrics": metrics_df,
         "logs": logs,
-        "trades": trades,
         "attribution": attribution_df,
         "bootstrap": bootstrap_df,
         "self_excitation_diagnostics": se_diag,
     }
 
-
-# ---------------------------------------------------------------------------
-# Purged & Embargoed Expanding-Window Monthly Walk-Forward OOS
-# ---------------------------------------------------------------------------
 
 def _build_monthly_walkforward_folds(
     index: pd.DatetimeIndex,
@@ -436,7 +415,6 @@ def _build_monthly_walkforward_folds(
         train_start = index[0]
         train_end_purged = test_start - embargo_td
 
-        # Verify sufficient rows in train and test
         tr_count = int(((index >= train_start) & (index <= train_end_purged)).sum())
         te_count = int(((index >= test_start) & (index <= test_end)).sum())
         if tr_count < 100 or te_count < 50:
@@ -598,7 +576,6 @@ def run_purged_walkforward(
             usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
             cfg=bt_cfg,
             funding=funding,
-            liquidity=liquidity,
             one_way_cost_bps=c1_full,
             bar_freq=freq_str,
         )
@@ -613,7 +590,6 @@ def run_purged_walkforward(
         tr_mask = (idx >= fold["train_start"]) & (idx <= fold["train_end_purged"])
         te_mask = (idx >= fold["test_start"]) & (idx <= fold["test_end"])
 
-        # STRICTLY TRAIN-ONLY PARAMETER SELECTION
         best_idx = 0
         best_obj = -1e18
         best_train_sr = 0.0
@@ -655,7 +631,6 @@ def run_purged_walkforward(
             usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
             cfg=bt_cfg,
             funding=funding,
-            liquidity=liquidity,
             one_way_cost_bps=c1_full,
             bar_freq=freq_str,
         )
@@ -781,10 +756,6 @@ def run_purged_walkforward(
     }
 
 
-# ---------------------------------------------------------------------------
-# Fee & Latency Capacity Surface
-# ---------------------------------------------------------------------------
-
 def run_fee_latency_sensitivity(
     prices: pd.DataFrame,
     *,
@@ -861,7 +832,6 @@ def run_fee_latency_sensitivity(
                 usdc_usdt_rate=decomp["usdc_usdt_rate"],
                 cfg=bt_fd,
                 funding=funding,
-                liquidity=liquidity,
                 one_way_cost_bps=c1_f,
                 action=sig_v2_f["action"],
                 bar_freq=freq_str,
@@ -885,7 +855,6 @@ def run_fee_latency_sensitivity(
                         usdc_usdt_rate=decomp["usdc_usdt_rate"],
                         cfg=bt_fd,
                         funding=funding,
-                        liquidity=liquidity,
                         one_way_cost_bps=c1_f,
                         action=b_sig["action"],
                         bar_freq=freq_str,
@@ -902,10 +871,6 @@ def run_fee_latency_sensitivity(
 
     return pd.DataFrame(rows)
 
-
-# ---------------------------------------------------------------------------
-# Fixed Rules Across Pairs, Before and After the Development Period
-# ---------------------------------------------------------------------------
 
 def daily_returns(net_pnl: pd.Series) -> pd.Series:
     """Compound bar-close returns by UTC day. The bar closing at midnight belongs to the day before."""

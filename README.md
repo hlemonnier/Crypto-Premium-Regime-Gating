@@ -258,7 +258,7 @@ python3 -m src.plots --tables-dir reports/tables --output-dir reports/figures
 ├── data/
 │   └── fixtures/                         # Committed 141 KB real SVB 5m fixture for offline CI/quickstart
 ├── notebooks/
-│   └── 01_report.ipynb                   # Lightweight reproducible walkthrough notebook
+│   └── 01_report.ipynb                   # Lightweight reproducible walkthrough notebook (needs Jupyter)
 ├── reports/
 │   ├── figures/                          # Curated publication figures (fig1..fig6)
 │   └── tables/                           # Curated CSV/JSON study and holdout tables (heavy parquets gitignored)

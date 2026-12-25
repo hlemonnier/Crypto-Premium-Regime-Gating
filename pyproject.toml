@@ -28,11 +28,6 @@ lint = [
     "types-PyYAML>=6.0",
     "types-requests>=2.31",
 ]
-dev = [
-    "crypto-premium-regime-gating[lint]",
-    "pytest>=8.0,<9.0",
-    "jupyter>=1.0",
-]
 
 [tool.setuptools.packages.find]
 include = ["src*"]

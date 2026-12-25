@@ -362,7 +362,6 @@ def decompose_premium(
             fx_spot.loc[valid_spot] = -np.log(spot_px.loc[valid_spot])
             break
 
-    # Causal Kalman fusion of FX factor
     fx_kf_filt, _, fx_kf_p, fx_kf_z = _kalman_fuse_fx(
         proxy_arr,
         fx_spot.to_numpy(dtype=np.float64),
@@ -384,7 +383,6 @@ def decompose_premium(
     fx_std = pd.Series(np.sqrt(np.maximum(fx_kf_p, 0.0)), index=prices.index, dtype="float64", name="fx_std")
     fx_z_innov = pd.Series(fx_kf_z, index=prices.index, dtype="float64", name="fx_z_innov")
 
-    # Idiosyncratic target basis
     basis_raw = (p_raw - fx_hat).rename("basis_raw")
 
     # Causal Kalman filter on idiosyncratic basis (separates persistent basis from 1-bar bounce)
