@@ -32,7 +32,6 @@ from src.execution_model import (
     ExecutionCostConfig,
     compute_four_leg_cost_series,
     compute_pair_cost_frame,
-    spot_borrow_cost_per_bar_bps,
 )
 from src.stats import (
     deflated_sharpe_ratio,
@@ -89,14 +88,12 @@ def _traded_bars(prices: pd.DataFrame, asset: str, quote: str) -> pd.Series:
 
 def _to_execution_cost_config(cfg: BacktestConfig) -> ExecutionCostConfig:
     return ExecutionCostConfig(
-        name=f"fee_{cfg.fee_bps_per_leg:g}bps_per_leg",
         fee_bps_usdc_leg=float(cfg.fee_bps_per_leg),
         fee_bps_usdt_leg=float(cfg.fee_bps_per_leg),
         half_spread_bps_usdc_leg=float(cfg.half_spread_bps_per_leg),
         half_spread_bps_usdt_leg=float(cfg.half_spread_bps_per_leg),
         impact_k=float(cfg.impact_coeff),
         order_notional_usd=float(cfg.order_notional_usd),
-        spot_short_borrow_apr=float(cfg.spot_short_borrow_apr),
     )
 
 
@@ -314,7 +311,6 @@ def build_trade_log(
     usdc_usdt_rate: pd.Series,
     cfg: BacktestConfig | None = None,
     funding: pd.DataFrame | None = None,
-    liquidity: pd.DataFrame | None = None,
     one_way_cost_bps: pd.Series | None = None,
     action: pd.Series | None = None,
     bar_freq: str | None = None,
@@ -360,7 +356,7 @@ def build_trade_log(
         funding_pnl = (pos_held * fund_unit).rename("funding_pnl")
     elif cfg.spot_short_borrow_apr > 0.0:
         freq_str = bar_freq or f"{round(infer_bar_minutes(idx))}min"
-        borrow_bar_bps = spot_borrow_cost_per_bar_bps(cfg.spot_short_borrow_apr, freq_str)
+        borrow_bar_bps = cfg.spot_short_borrow_apr * 1e4 / periods_per_year_from_freq(freq_str)
         n_short_legs = 1.0 + (abs(float(cfg.hedge_weight)) if track == "4leg_hedged_rv" else 0.0)
         funding_pnl = (-pos_held.abs() * n_short_legs * borrow_bar_bps * 1e-4).rename("funding_pnl")
     else:
@@ -368,7 +364,7 @@ def build_trade_log(
 
     # Exact unified transaction costs
     if one_way_cost_bps is None:
-        c1_bps = compute_portfolio_one_way_cost_bps(prices, cfg, liquidity=liquidity)
+        c1_bps = compute_portfolio_one_way_cost_bps(prices, cfg)
     else:
         c1_bps = pd.to_numeric(one_way_cost_bps.reindex(idx), errors="coerce").ffill().fillna(0.0).clip(lower=0.0)
         c1_bps = c1_bps.rename("one_way_cost_bps")
@@ -412,11 +408,9 @@ def run_tradeable_backtest(
     usdc_usdt_rate: pd.Series,
     cfg: BacktestConfig | None = None,
     funding: pd.DataFrame | None = None,
-    liquidity: pd.DataFrame | None = None,
     one_way_cost_bps: pd.Series | None = None,
     action: pd.Series | None = None,
     bar_freq: str | None = None,
-    n_trials_dsr: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Run exact tradeable USD-numeraire backtest and compute institutional metrics.
 
@@ -433,7 +427,6 @@ def run_tradeable_backtest(
         usdc_usdt_rate=usdc_usdt_rate,
         cfg=cfg,
         funding=funding,
-        liquidity=liquidity,
         one_way_cost_bps=one_way_cost_bps,
         action=action,
         bar_freq=bar_freq,
@@ -456,7 +449,7 @@ def run_tradeable_backtest(
     # Full-series Lo (2002) Sharpe & DSR inference
     lo_full = lo_sharpe_inference(net_pnl, periods_per_year=ppy)
     psr_full = probabilistic_sharpe_ratio(net_pnl, inference=lo_full)
-    dsr_info = deflated_sharpe_ratio(net_pnl, n_trials=n_trials_dsr, inference=lo_full)
+    dsr_info = deflated_sharpe_ratio(net_pnl, n_trials=1, inference=lo_full)
 
     # Active-bar Sharpe with mathematically exact sqrt(active_ratio * ppy) scaling
     if net_active.size >= 2 and float(net_active.std(ddof=1)) > 1e-15:

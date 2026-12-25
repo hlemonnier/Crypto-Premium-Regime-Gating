@@ -354,6 +354,17 @@ def test_funding_settles_each_leg_on_its_own_schedule() -> None:
         np.testing.assert_allclose(known.iloc[2:5].to_numpy(), latest[track], atol=1e-15)
 
 
+def test_spot_borrow_rate_is_charged_on_every_held_short_leg() -> None:
+    idx = pd.date_range("2024-01-01 00:05:00", periods=4, freq="5min", tz="UTC")
+    prices = pd.DataFrame({f"{a}{q}_close": 100.0 for a in ("BTC", "ETH") for q in ("USDC", "USDT")}, index=idx)
+    per_bar = 0.05 / (365.25 * 24 * 12)
+    for track, short_legs in (("2leg_direct", 1.0), ("4leg_hedged_rv", 2.0)):
+        cfg = BacktestConfig(track=track, execution_delay_bars=0, spot_short_borrow_apr=0.05)
+        position = pd.Series([0.0, 1.0, -0.5, 0.0], index=idx)
+        log, _, _ = run_tradeable_backtest(prices, position, usdc_usdt_rate=pd.Series(1.0, index=idx), cfg=cfg, bar_freq="5min")
+        np.testing.assert_allclose(log["funding_pnl"], np.array([0.0, 0.0, -1.0, -0.5]) * short_legs * per_bar, rtol=1e-12)
+
+
 def test_sortino_uses_downside_deviation_over_all_bars() -> None:
     """Averaging only the losing bars overstates downside risk and can push Sortino below Sharpe."""
     idx = pd.date_range("2024-01-01 00:05:00", periods=6, freq="5min", tz="UTC")

@@ -345,23 +345,20 @@ def run_ablation_and_benchmarks(
     # Execute backtests across all variants
     metric_rows: list[dict[str, Any]] = []
     logs: dict[str, pd.DataFrame] = {}
-    trades: dict[str, pd.DataFrame] = {}
     attribution_frames: list[pd.DataFrame] = []
 
     for name, (sig_df, bt_cfg, c1_ser) in variants.items():
-        tlog, tdf, met = run_tradeable_backtest(
+        tlog, _, met = run_tradeable_backtest(
             prices,
             sig_df["target_position"],
             usdc_usdt_rate=decomp["usdc_usdt_rate"],
             cfg=bt_cfg,
             funding=funding,
-            liquidity=liquidity,
             one_way_cost_bps=c1_ser,
             action=sig_df.get("action"),
             bar_freq=freq_str,
         )
         logs[name] = tlog
-        trades[name] = tdf
         metric_rows.append({"variant": name, **met})
         if name in {"00_legacy_v1_honest", "01_naive_2leg", "05_upgraded_v2", "07_hedged_4leg_rv"}:
             attribution_frames.append(compute_regime_attribution(tlog, regimes["regime"], variant_name=name))
@@ -402,7 +399,6 @@ def run_ablation_and_benchmarks(
         "signals_v2": sig_v2,
         "metrics": metrics_df,
         "logs": logs,
-        "trades": trades,
         "attribution": attribution_df,
         "bootstrap": bootstrap_df,
         "self_excitation_diagnostics": se_diag,
@@ -598,7 +594,6 @@ def run_purged_walkforward(
             usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
             cfg=bt_cfg,
             funding=funding,
-            liquidity=liquidity,
             one_way_cost_bps=c1_full,
             bar_freq=freq_str,
         )
@@ -655,7 +650,6 @@ def run_purged_walkforward(
             usdc_usdt_rate=decomp_full["usdc_usdt_rate"],
             cfg=bt_cfg,
             funding=funding,
-            liquidity=liquidity,
             one_way_cost_bps=c1_full,
             bar_freq=freq_str,
         )
@@ -861,7 +855,6 @@ def run_fee_latency_sensitivity(
                 usdc_usdt_rate=decomp["usdc_usdt_rate"],
                 cfg=bt_fd,
                 funding=funding,
-                liquidity=liquidity,
                 one_way_cost_bps=c1_f,
                 action=sig_v2_f["action"],
                 bar_freq=freq_str,
@@ -885,7 +878,6 @@ def run_fee_latency_sensitivity(
                         usdc_usdt_rate=decomp["usdc_usdt_rate"],
                         cfg=bt_fd,
                         funding=funding,
-                        liquidity=liquidity,
                         one_way_cost_bps=c1_f,
                         action=b_sig["action"],
                         bar_freq=freq_str,

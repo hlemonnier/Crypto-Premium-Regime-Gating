@@ -153,15 +153,12 @@ def detect_depeg_gate(
         if not in_depeg:
             if oc:
                 in_depeg = True
-                consec_recover = 0
                 depeg_reason[t] = "onchain_depeg"
             elif finite and dev >= severe_bps:
                 in_depeg = True
-                consec_recover = 0
                 depeg_reason[t] = "severe_fx_shock"
             elif consec_breach >= min_bars:
                 in_depeg = True
-                consec_recover = 0
                 depeg_reason[t] = "sustained_fx_depeg"
         else:
             if (not oc) and finite and (dev <= recover_bps):
@@ -735,11 +732,7 @@ def build_regime_frame(
     regime_arr = np.select([depeg_arr, np.array(stress_flag, dtype=bool)], ["depeg", "stress"], default="calm")
 
     # Layer 3: Shock events and self-excitation (INGARCH + fixed bar-unit Hawkes)
-    shock_event = (
-        pd.Series(np.abs(z_basis) > float(cfg.event_z_threshold), index=idx, name="shock_event")
-        .fillna(False)
-        .astype(bool)
-    )
+    shock_event = pd.Series(np.abs(z_basis) > float(cfg.event_z_threshold), index=idx, name="shock_event")
 
     if cfg.enable_ingarch:
         ingarch_df = estimate_ingarch_causal(

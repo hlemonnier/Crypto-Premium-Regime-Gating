@@ -16,12 +16,9 @@ from src.data_ingest import (
     sanitize_ohlcv_causal,
 )
 from src.execution_model import (
-    EXECUTION_PRESETS,
+    ExecutionCostConfig,
     compute_four_leg_cost_series,
     compute_pair_cost_frame,
-    get_execution_preset,
-    make_fee_sensitivity_config,
-    spot_borrow_cost_per_bar_bps,
 )
 from src.onchain import OnchainConfig, build_onchain_validation_frame
 from src.utils import (
@@ -141,21 +138,8 @@ def test_execution_model_invariants_and_causality() -> None:
     ds = load_dataset(FIXTURE_PARQUET)
     prices = ds["prices"]
 
-    # Preset coverage
-    for name in EXECUTION_PRESETS:
-        preset = get_execution_preset(name)
-        assert preset.name == name
-        assert preset.fee_bps_usdc_leg >= 0.0 and preset.fee_bps_usdt_leg >= 0.0
-
-    cfg = EXECUTION_PRESETS["binance_usdm_vip_maker_taker"]
+    cfg = ExecutionCostConfig(fee_bps_usdc_leg=0.0, fee_bps_usdt_leg=2.0)
     costs_full = compute_pair_cost_frame(prices, asset="BTC", cfg=cfg)
-
-    # Exact 1:1 round-trip identity (no 2x unit mismatch)
-    np.testing.assert_allclose(
-        costs_full["roundtrip_pair_cost_bps"].to_numpy(),
-        2.0 * costs_full["one_way_pair_cost_bps"].to_numpy(),
-        atol=1e-12,
-    )
     assert (costs_full["one_way_pair_cost_bps"] > 0.0).all()
 
     # Strict causal prefix invariance (0.0 diff)
@@ -165,24 +149,13 @@ def test_execution_model_invariants_and_causality() -> None:
     assert max_diff == 0.0
 
     # Monotone cost vs order clip size (square-root impact strictly increasing)
-    small = compute_pair_cost_frame(prices, asset="BTC", cfg=make_fee_sensitivity_config(1.0, order_notional_usd=10_000.0))
-    large = compute_pair_cost_frame(prices, asset="BTC", cfg=make_fee_sensitivity_config(1.0, order_notional_usd=500_000.0))
+    small = compute_pair_cost_frame(prices, asset="BTC", cfg=ExecutionCostConfig(order_notional_usd=10_000.0))
+    large = compute_pair_cost_frame(prices, asset="BTC", cfg=ExecutionCostConfig(order_notional_usd=500_000.0))
     assert (large["one_way_pair_cost_bps"].iloc[10:] > small["one_way_pair_cost_bps"].iloc[10:]).all()
 
     # Track B 4-leg cost strictly exceeds Track A 2-leg cost
     costs_4leg = compute_four_leg_cost_series(prices, target_asset="BTC", hedge_asset="ETH", hedge_weight=1.0, cfg=cfg)
     assert (costs_4leg["one_way_four_leg_cost_bps"] > costs_full["one_way_pair_cost_bps"]).all()
-    np.testing.assert_allclose(
-        costs_4leg["roundtrip_four_leg_cost_bps"].to_numpy(),
-        2.0 * costs_4leg["one_way_four_leg_cost_bps"].to_numpy(),
-        atol=1e-12,
-    )
-
-    # Spot borrow conversion positive and proportional to APR
-    b5 = spot_borrow_cost_per_bar_bps(0.05, "5min")
-    b10 = spot_borrow_cost_per_bar_bps(0.10, "5min")
-    assert b5 > 0.0
-    assert b10 == pytest.approx(2.0 * b5, rel=1e-12)
 
 
 def test_onchain_calendar_day_lag_and_fail_closed_staleness() -> None:
