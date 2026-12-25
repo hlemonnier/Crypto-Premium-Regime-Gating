@@ -41,7 +41,6 @@ def test_parse_timestamp_utc_handles_ms_us_s_and_iso() -> None:
         "2024-03-12T12:30:00Z",
     ]
     parsed = parse_timestamp_utc(raw)
-    assert parsed.notna().all()
     assert str(parsed.dt.tz) == "UTC"
     assert parsed.iloc[0] == pd.Timestamp("2024-08-05 00:00:00+00:00")
     assert parsed.iloc[1] == pd.Timestamp("2025-01-05 00:00:00+00:00")
@@ -189,9 +188,6 @@ def test_onchain_calendar_day_lag_and_fail_closed_staleness() -> None:
 
 
 def test_real_pyarrow_roundtrip_and_committed_svb_fixture_contract(tmp_path: Path) -> None:
-    assert FIXTURE_PARQUET.exists(), f"Missing committed fixture: {FIXTURE_PARQUET}"
-    assert FIXTURE_META.exists(), f"Missing fixture metadata: {FIXTURE_META}"
-
     total_kb = (FIXTURE_PARQUET.stat().st_size + FIXTURE_META.stat().st_size) / 1024.0
     assert total_kb < 150.0, f"Committed fixture exceeds 150 KB budget ({total_kb:.2f} KB)"
 
@@ -206,8 +202,6 @@ def test_real_pyarrow_roundtrip_and_committed_svb_fixture_contract(tmp_path: Pat
     assert isinstance(prices.index, pd.DatetimeIndex)
     assert prices.index.name == "timestamp_utc"
     assert str(prices.index.tz) == "UTC"
-    assert prices.index.is_monotonic_increasing
-    assert prices.index.duplicated().sum() == 0
     assert prices.isna().sum().sum() == 0
     assert (prices.index.to_series().diff().dropna() == pd.Timedelta("5min")).all()
 

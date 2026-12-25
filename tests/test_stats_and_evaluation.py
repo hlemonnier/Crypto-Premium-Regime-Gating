@@ -125,9 +125,6 @@ def _make_five_month_hourly_panel(seed: int = 55) -> pd.DataFrame:
         p_usdt = rw
         p_usdc = rw * np.exp(spread)
         for q, px in (("USDC", p_usdc), ("USDT", p_usdt)):
-            cols[f"{asset}{q}_open"] = px
-            cols[f"{asset}{q}_high"] = px * 1.001
-            cols[f"{asset}{q}_low"] = px * 0.999
             cols[f"{asset}{q}_close"] = px
             cols[f"{asset}{q}_volume"] = np.full(n, 50.0)
             cols[f"{asset}{q}_quote_volume"] = px * 50.0
@@ -172,9 +169,6 @@ def test_purged_walkforward_embargo_separation_and_zero_oos_leakage() -> None:
     prices_pert = prices.copy()
     july_mask = prices_pert.index >= pd.Timestamp("2024-07-01 00:00:00+00:00")
     prices_pert.loc[july_mask, "BTCUSDC_close"] *= 1.08
-    prices_pert.loc[july_mask, "BTCUSDC_open"] *= 1.08
-    prices_pert.loc[july_mask, "BTCUSDC_high"] *= 1.08
-    prices_pert.loc[july_mask, "BTCUSDC_low"] *= 1.08
 
     wf_pert = run_purged_walkforward(prices_pert, **wf_kwargs)
 

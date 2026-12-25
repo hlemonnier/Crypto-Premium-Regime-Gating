@@ -3,7 +3,7 @@
 The daily API can return an empty list or a list of invalid observations.
 Neither is a tradable quote. Preserve errors for bad envelopes and configuration.
 """
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import pandas as pd
 import pytest
@@ -75,9 +75,15 @@ def test_failed_download_leaves_no_partial_file(tmp_path):
     """Retry a transient outage, then report a final error without an empty cache hit."""
     from src.binance_data import download_file_cached
 
+    def cut_off(chunk_size):
+        yield b"half of the file"
+        raise TimeoutError("temporary")
+
+    reply = MagicMock()
+    reply.__enter__.return_value.iter_content = cut_off
     destination = tmp_path / "observations.zip"
     with (
-        patch("src.binance_data.requests.get", side_effect=TimeoutError("temporary")) as request,
+        patch("src.binance_data.requests.get", side_effect=[TimeoutError("temporary"), reply]) as request,
         patch("src.binance_data.time.sleep"),
         pytest.raises(RuntimeError, match="after 2 attempts"),
     ):

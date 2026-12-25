@@ -212,6 +212,7 @@ def test_strategy_signals_match_bar_by_bar_policy_with_and_without_shared_ou_est
         assert ou[name]["horizon_bars"].tolist() == want_horizon
         np.testing.assert_allclose(ou[name]["reversion_fraction"], want_reversion, rtol=1e-12)
     assert (ou["basis_smooth"]["ou_phi"] <= cfg.ou_phi_min).any()
+    assert (ou["fx_hat"]["ou_phi"] >= 1.0).any()
 
     pay = cost.ffill().fillna(2.5)
     position, held = 0.0, 0
