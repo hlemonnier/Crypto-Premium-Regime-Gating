@@ -434,6 +434,24 @@ def _build_monthly_walkforward_folds(
     return folds
 
 
+_DEFAULT_GRID = {
+    "entry_cost_multiplier": [1.0, 1.5, 2.0],
+    "carry_weight": [0.0, 0.5, 1.0],
+    "rebalance_deadband": [0.15, 0.30],
+    "markov_enter_prob": [0.75, 0.90],
+}
+
+
+def validate_grid(grid: dict[str, list[float]]) -> None:
+    if not isinstance(grid, dict):
+        raise ValueError("walkforward.grid must be a mapping.")
+    for name, values in grid.items():
+        if name not in _DEFAULT_GRID:
+            raise ValueError(f"Unknown walk-forward grid parameter: {name}. Expected a subset of {sorted(_DEFAULT_GRID)}.")
+        if not isinstance(values, list) or not values:
+            raise ValueError(f"walkforward.grid.{name} must be a nonempty list.")
+
+
 def run_purged_walkforward(
     prices: pd.DataFrame,
     *,
@@ -468,6 +486,8 @@ def run_purged_walkforward(
     freq_str = bar_freq or f"{round(bar_minutes)}min"
     ppy = periods_per_year_from_freq(freq_str)
 
+    if grid_spec is not None:
+        validate_grid(grid_spec)
     folds = _build_monthly_walkforward_folds(
         idx,
         min_train_months=min_train_months,
@@ -489,16 +509,7 @@ def run_purged_walkforward(
         "rebalance_deadband": strategy_cfg.rebalance_deadband,
         "markov_enter_prob": regime_cfg.markov_enter_prob,
     }
-    default_grid = {
-        "entry_cost_multiplier": [1.0, 1.5, 2.0],
-        "carry_weight": [0.0, 0.5, 1.0],
-        "rebalance_deadband": [0.15, 0.30],
-        "markov_enter_prob": [0.75, 0.90],
-    }
-    gs = grid_spec or default_grid
-    unknown = sorted(set(gs) - set(configured))
-    if unknown:
-        raise ValueError(f"Unknown walk-forward grid parameters: {unknown}. Expected a subset of {sorted(configured)}.")
+    gs = grid_spec or _DEFAULT_GRID
     entry_mults, carry_ws, deadbands, markov_ps = (
         [float(x) for x in gs.get(name, [value])] for name, value in configured.items()
     )

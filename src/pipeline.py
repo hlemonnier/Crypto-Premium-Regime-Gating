@@ -33,6 +33,7 @@ from src.evaluation import (
     run_cross_pair_comparison,
     run_fee_latency_sensitivity,
     run_purged_walkforward,
+    validate_grid,
 )
 from src.regimes import RegimeConfig
 from src.strategy import CalibratedEdgeConfig, StrategyConfig
@@ -51,10 +52,37 @@ def load_config(path: str | Path) -> dict[str, Any]:
     if not cfg_path.exists():
         raise FileNotFoundError(f"Config not found: {cfg_path}")
     with cfg_path.open("r", encoding="utf-8") as handle:
-        data = yaml.safe_load(handle) or {}
-    if isinstance(data, dict):
-        return data
-    raise ValueError("Top-level config must be a YAML mapping.")
+        data = yaml.safe_load(handle)
+    if not isinstance(data, dict):
+        raise ValueError("Top-level config must be a YAML mapping.")
+
+    # Validate the whole file even when a short demo does not run every stage.
+    sections = {
+        "data": {"default_dataset", "target_asset", "proxy_assets", "quote_a", "quote_b"},
+        "walkforward": {"min_train_months", "embargo_hours", "min_train_trades", "grid"},
+        "sensitivity": {"fee_bps_per_leg_grid", "latency_bars_grid"},
+        "holdout": {"assets", "development_end", "fee_bps_per_leg_grid", "latency_bars_grid", "bootstrap_block_days"},
+        "outputs": {"tables_dir"},
+    }
+    for name, cls in (
+        ("decomposition", DecompositionConfig),
+        ("regimes", RegimeConfig),
+        ("strategy", StrategyConfig),
+        ("backtest", BacktestConfig),
+        ("calibrated_edge", CalibratedEdgeConfig),
+    ):
+        sections[name] = {field.name for field in fields(cls)}
+    for name, settings in data.items():
+        if name not in sections:
+            raise ValueError(f"Unknown config section: {name}")
+        if not isinstance(settings, dict):
+            raise ValueError(f"{name} must be a YAML mapping.")
+        for key in settings:
+            if key not in sections[name]:
+                raise ValueError(f"Unknown setting: {name}.{key}")
+    if "grid" in data.get("walkforward", {}):
+        validate_grid(data["walkforward"]["grid"])
+    return data
 
 
 def _read_table(path: Path) -> pd.DataFrame:
@@ -255,12 +283,10 @@ def run_full_study(
         if p.exists():
             dataset_paths.append(p)
     if not dataset_paths:
-        # Fallback to committed fixture if processed datasets have not been fetched
-        fixture = Path(config.get("data", {}).get("default_dataset", "data/fixtures/bybit_svb_depeg_2023_5m.parquet"))
-        if fixture.exists():
-            dataset_paths.append(fixture)
-        else:
-            raise FileNotFoundError(f"No study datasets found in {root} and fixture missing at {fixture}.")
+        raise FileNotFoundError(
+            f"No study datasets found in {root}. Run python -m src.fetch_study_data first, "
+            "or omit --study to try the bundled fixture."
+        )
 
     all_metrics: list[pd.DataFrame] = []
     all_attr: list[pd.DataFrame] = []
@@ -484,9 +510,10 @@ def run_holdout_study(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Crypto Premium Regime Gating — Causal Quant Pipeline")
     parser.add_argument("--config", default="configs/config.yaml", help="Path to YAML config.")
-    parser.add_argument("--dataset", default=None, help="Path to single dataset directory or parquet fixture.")
-    parser.add_argument("--study", action="store_true", help="Run full multi-dataset study + walk-forward + sensitivity.")
-    parser.add_argument("--holdout", action="store_true", help="Run the fixed rules on four pairs after the development period.")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--dataset", default=None, help="Path to single dataset directory or parquet fixture.")
+    mode.add_argument("--study", action="store_true", help="Run full multi-dataset study + walk-forward + sensitivity.")
+    mode.add_argument("--holdout", action="store_true", help="Run the fixed rules on four pairs after the development period.")
     parser.add_argument("--data-root", default="data/processed", help="Processed datasets directory for --study and --holdout.")
     parser.add_argument("--output-dir", default=None, help="Output directory for exported tables.")
     parser.add_argument("--n-boot", type=int, default=500, help="Bootstrap replications.")
