@@ -1,4 +1,4 @@
-# Crypto premiums across USDC and USDT
+# Crypto Cross-Quote Premium Decomposition & Regime Gating
 
 [![Checks](https://github.com/hlemonnier/Crypto-Premium-Regime-Gating/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/hlemonnier/Crypto-Premium-Regime-Gating/actions/workflows/tests.yml) · [MIT license](LICENSE)
 
@@ -16,12 +16,19 @@ Use Python 3.10–3.12. After installation, the bundled March 2023 USDC depeg sa
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
+```
+
+### Offline Quickstart (Fresh Clone — Zero Network Required)
+
+With dependencies installed, run the bundled example from the repository root.
+
+```bash
 python -m src.pipeline --output-dir reports/runs/fixture_demo
 ```
 
 Open `reports/runs/fixture_demo/metrics.csv` to compare eight variants. These 864 five-minute bars exercise the pipeline. The published stress test uses one-minute data, so its drawdowns differ.
 
-## Findings
+## Executive Summary
 
 The study compares a fixed-threshold trade, the same trade with a depeg circuit breaker, a strategy that also accounts for funding, execution costs and volatility (`upgraded_v2`), and a fixed-weight rule called *calibrated edge*. The default simulation delays execution by one bar and assumes **1 bp per leg per side**, plus half-spread and impact.
 
@@ -236,13 +243,13 @@ These months have now been used once. Tuning a rule on them would turn them into
 
 ---
 
-## 4. Reproduce the full study
+## 4. Quickstart & Full Reproducibility
 
 Run the offline checks first with `python -m pytest -v -ra`. The following commands need public archives and regenerate the published tables and figures. Use a fresh checkout to keep any working results.
 
 Choose one mode per invocation. Use `--dataset` for a single file, `--study` for the development study or `--holdout` for the later months. A missing study archive or unrecognized configuration key stops the run. The standalone example above uses the fixture selected in `configs/config.yaml`.
 
-### Market data and published results
+### Full Real Market Reproduction (Public Archives)
 
 The pipeline downloads public historical trade klines, 8-hour funding rates, spot `USDCUSDT` klines, and $\pm 1\%$ depth telemetry from `data.binance.vision` and Bybit v5 API, runs the full study (12m Binance 5m + three 1m stress episodes + 9-month purged walk-forward + fee/latency grid) and the later months of section 3.7, and regenerates all tables and figures. The published intervals use 1,000 bootstrap replications. The CLI defaults to 500. Bybit refuses connections from some countries, including the United States. There, pass the four `binance_*` names to `--datasets` in the first command. The study then covers the Binance sets only, and the figure script leaves Figures 1 and 3 as they are.
 
