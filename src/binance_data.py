@@ -549,7 +549,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--end", required=True, help="Inclusive end date YYYY-MM-DD.")
     parser.add_argument("--bar-freq", default="5min", help="Target uniform bar frequency (e.g. 1min, 5min).")
     parser.add_argument("--assets", nargs="+", default=list(DEFAULT_ASSETS), help="Assets to fetch (USDC & USDT pairs).")
-    parser.add_argument("--include-bookdepth", action="store_true", help="Also fetch sanitized ±1% bookDepth telemetry.")
+    parser.add_argument("--include-bookdepth", action="store_true", help="Also fetch sanitized ±1%% bookDepth telemetry.")
     parser.add_argument("--cadence", choices=["auto", "monthly", "daily"], default="auto", help="Binance archive cadence.")
     parser.add_argument("--raw-root", default="data/raw/binance", help="Local raw archive cache root.")
     parser.add_argument("--processed-root", default="data/processed", help="Processed dataset output root.")

@@ -1,13 +1,39 @@
 # Crypto Cross-Quote Premium Decomposition & Regime Gating
 
+[![Checks](https://github.com/hlemonnier/Crypto-Premium-Regime-Gating/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/hlemonnier/Crypto-Premium-Regime-Gating/actions/workflows/tests.yml) · [MIT license](LICENSE)
+
 When BTC trades at a premium in USDC, is BTC temporarily expensive on one book, or has USDC lost value? The distinction matters for a trader short `BTCUSDC` and long `BTCUSDT`. A sell-off in USDC can widen the spread just as a mean-reversion rule adds exposure.
+
+**The main BTC test missed its target.** The calibrated rule gained 10.2 basis points over 21 later months, below the baseline’s 21.9. Its gain of 106.6 basis points across four assets came from a secondary test and depended on execution costs.
+
+[Compare the rules](reports/figures/fig6_holdout.png) · [Inspect the later months](reports/tables/holdout/) · [Read the configuration](configs/config.yaml)
+
+## Run the offline example
+
+Use Python 3.10–3.12. After installation, the bundled March 2023 USDC depeg sample runs without an exchange account or a download.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+### Offline Quickstart (Fresh Clone — Zero Network Required)
+
+With dependencies installed, run the bundled example from the repository root.
+
+```bash
+python -m src.pipeline --output-dir reports/runs/fixture_demo
+```
+
+Open `reports/runs/fixture_demo/metrics.csv` to compare eight variants. These 864 five-minute bars exercise the pipeline. The published stress test uses one-minute data, so its drawdowns differ.
 
 ## Executive Summary
 
 The study compares a fixed-threshold trade, the same trade with a depeg circuit breaker, a strategy that also accounts for funding, execution costs and volatility (`upgraded_v2`), and a fixed-weight rule called *calibrated edge*. The default simulation delays execution by one bar and assumes **1 bp per leg per side**, plus half-spread and impact.
 
 - **On 21 later months, v2 loses.** All parameters were chosen on data up to February 2025. From March 2025 through November 2026, v2 with fixed parameters lost 369.9 bps on BTC while the baseline earned 21.9 bps. The version published before the corrections listed in [section 3.7](#37-twenty-one-later-months) lost 290.0 bps.
-- **A simpler rule holds up on four pairs, not on BTC.** Calibrated edge earned 106.6 bps on an equal-weight book of BTC, ETH, SOL and BNB over the same months. On BTC alone it earned 10.2 bps, less than the baseline, so it failed the test fixed in advance. About half of the book's gain came from October 10 to 31, 2025.
+- **A simpler rule gained on the four-pair book but trailed the BTC baseline.** Calibrated edge earned 106.6 bps on an equal-weight book of BTC, ETH, SOL and BNB over the same months. On BTC alone it earned 10.2 bps, less than the baseline, so it failed the test fixed in advance. About half of the book's gain came from October 10 to 31, 2025.
 - **Depeg risk.** During the March 2023 USDC depeg on Bybit spot, maximum drawdown was 1,381.7 bps for the baseline, 76.0 bps with the circuit breaker alone and 32.7 bps for v2. Even v2 lost 32.7 bps. This is one six-day episode.
 - **Fixed rules over 12 months.** On Binance USD-M perpetuals (March 2024 through February 2025, 105,120 five-minute bars), v2 returned −2.92 bps with a 58.01 bps drawdown. The baseline returned +20.49 bps with a 53.47 bps drawdown. The depeg gate never triggered on this panel.
 - **Walk-forward results.** With parameters selected on past data each month, v2 returned +54.38 bps over nine test months versus +32.38 bps for the baseline. The 95% bootstrap interval for the difference spans zero (−35.91 to +77.52 bps). v2's smaller tail losses come from holding smaller positions. They disappear when the baseline is scaled to the same average exposure.
@@ -154,8 +180,7 @@ Returns are in cumulative bps over 12 months. With a five-minute delay, the base
 
 Other strategies on the same account could affect pricing. Even with lower fees, a desk would still have to weigh the return against other uses of its capital.
 
-<details>
-<summary>Reproduce the 30-day volume estimate</summary>
+#### Reproduce the 30-day volume estimate
 
 After fetching the Binance panel, run this from the repository root. The calculation uses absolute changes in executed position, including partial resizes, at five-minute intervals.
 
@@ -170,7 +195,6 @@ rolling = volume.rolling("30D", min_periods=30 * 24 * 12).sum()
 print(volume.sum(), rolling.median(), rolling.max())
 ```
 
-</details>
 
 ![Fee and execution delay sensitivity](reports/figures/fig4_fee_latency_capacity.png)
 
@@ -221,25 +245,13 @@ These months have now been used once. Tuning a rule on them would turn them into
 
 ## 4. Quickstart & Full Reproducibility
 
-### Offline Quickstart (Fresh Clone — Zero Network Required)
+Run the offline checks first with `python -m pytest -v -ra`. The following commands need public archives and regenerate the published tables and figures. Use a fresh checkout to keep any working results.
 
-A compact real-market fixture (`data/fixtures/bybit_svb_depeg_2023_5m.parquet`, `141 KB`, 864 bar-close UTC 5-minute rows covering the March 2023 SVB USDC depeg) is committed in git so tests and single-dataset runs work out of the box:
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-
-# 1. Run full invariant-driven pytest suite (0 skips, real pyarrow I/O)
-python3 -m pytest -v -ra
-
-# 2. Run pipeline offline on the committed SVB depeg fixture
-python3 -m src.pipeline --dataset data/fixtures/bybit_svb_depeg_2023_5m.parquet --output-dir reports/runs/fixture_demo
-```
+Choose one mode per invocation. Use `--dataset` for a single file, `--study` for the development study or `--holdout` for the later months. A missing study archive or unrecognized configuration key stops the run. The standalone example above uses the fixture selected in `configs/config.yaml`.
 
 ### Full Real Market Reproduction (Public Archives)
 
-Downloads public historical trade klines, 8-hour funding rates, spot `USDCUSDT` klines, and $\pm 1\%$ depth telemetry from `data.binance.vision` and Bybit v5 API, runs the full study (12m Binance 5m + three 1m stress episodes + 9-month purged walk-forward + fee/latency grid) and the later months of section 3.7, and regenerates all tables and figures. The published intervals use 1,000 bootstrap replications. The CLI defaults to 500. Bybit refuses connections from some countries, including the United States. There, pass the four `binance_*` names to `--datasets` in the first command. The study then covers the Binance sets only, and the figure script leaves Figures 1 and 3 as they are.
+The pipeline downloads public historical trade klines, 8-hour funding rates, spot `USDCUSDT` klines, and $\pm 1\%$ depth telemetry from `data.binance.vision` and Bybit v5 API, runs the full study (12m Binance 5m + three 1m stress episodes + 9-month purged walk-forward + fee/latency grid) and the later months of section 3.7, and regenerates all tables and figures. The published intervals use 1,000 bootstrap replications. The CLI defaults to 500. Bybit refuses connections from some countries, including the United States. There, pass the four `binance_*` names to `--datasets` in the first command. The study then covers the Binance sets only, and the figure script leaves Figures 1 and 3 as they are.
 
 ```bash
 python3 -m src.fetch_study_data
@@ -294,6 +306,12 @@ python3 -m src.plots --tables-dir reports/tables --output-dir reports/figures
 - **Stablecoin Margin & Collateral Haircuts**: `backtest.py` supports explicit `usdc_collateral_weight` translation sensitivity; desks running USDC-margined inventory should include explicit cross-collateral conversion costs and borrow limits during depeg stress.
 
 ---
+
+## Contributing
+
+Install the development tools with `python -m pip install -e ".[lint]"` and run `ruff check .`, `mypy` and `python -m pytest -ra`. Include a small, reproducible input for changes to timing, costs or accounting. Keep the published holdout separate from any new tuning.
+
+Use [Cite this repository](CITATION.cff) and include the commit and data window in replications.
 
 ## License
 
